@@ -1,0 +1,219 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Pillar 3: Reusable hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'ahmadghazi413@gmail.com';
+    }
+
+    // Pillar 2: Validation Blueprints
+    function isValidUserProfile(data, expectedUid) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoUrl', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == expectedUid
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMeetingRecord(data) {
+      return data.keys().hasAll(['ownerId', 'roomCode', 'title', 'status', 'participantCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'roomCode', 'title', 'status', 'participantCount', 'scheduledAt', 'hasPassword', 'passcode', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.roomCode is string
+        && data.roomCode.size() >= 3
+        && data.roomCode.size() <= 48
+        && data.roomCode.matches('^[a-z0-9\\-_]+$')
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 80
+        && data.status is string
+        && data.status in ['scheduled', 'active', 'ended']
+        && data.participantCount is int
+        && data.participantCount >= 1
+        && data.participantCount <= 100
+        && (!('scheduledAt' in data) || (data.scheduledAt is int && data.scheduledAt >= 0))
+        && (!('hasPassword' in data) || data.hasPassword is bool)
+        && (!('passcode' in data) || (data.passcode is string && data.passcode.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMeetingNote(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'content', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['authorId', 'authorName', 'content', 'createdAt', 'updatedAt'])
+        && isValidId(data.authorId)
+        && data.authorId == request.auth.uid
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 60
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDomainTransition(data) {
+      return data.keys().hasAll(['enabled', 'oldBrandName', 'newBrandName', 'newDomain', 'startedAt', 'durationDays', 'updatedAt'])
+        && data.keys().hasOnly(['enabled', 'oldBrandName', 'newBrandName', 'newDomain', 'startedAt', 'durationDays', 'updatedAt'])
+        && data.enabled is bool
+        && data.oldBrandName is string
+        && data.oldBrandName.size() >= 1
+        && data.oldBrandName.size() <= 40
+        && data.newBrandName is string
+        && data.newBrandName.size() >= 1
+        && data.newBrandName.size() <= 40
+        && data.newDomain is string
+        && data.newDomain.size() >= 3
+        && data.newDomain.size() <= 120
+        && data.newDomain.matches('^[a-zA-Z0-9.\\-]+$')
+        && data.startedAt is int
+        && data.startedAt >= 0
+        && data.durationDays is int
+        && data.durationDays >= 1
+        && data.durationDays <= 90
+        && data.updatedAt is timestamp;
+    }
+
+    // Users collection: strict owner-only access
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // Meetings collection: authenticated read/list and owner-scoped write updates
+    match /meetings/{meetingId} {
+      allow get: if isValidId(meetingId) && isVerifiedUser();
+      allow list: if isVerifiedUser();
+      allow create: if isValidId(meetingId)
+        && isVerifiedUser()
+        && isValidMeetingRecord(incoming())
+        && incoming().status in ['scheduled', 'active']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(meetingId)
+        && isVerifiedUser()
+        && isValidMeetingRecord(incoming())
+        && existing().ownerId == request.auth.uid
+        && existing().status != 'ended'
+        && incoming().ownerId == existing().ownerId
+        && incoming().roomCode == existing().roomCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'participantCount', 'scheduledAt', 'hasPassword', 'passcode', 'updatedAt']))
+          || (existing().status == 'scheduled'
+            && incoming().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'participantCount', 'hasPassword', 'passcode', 'updatedAt']))
+          || (incoming().status == 'ended'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isValidId(meetingId)
+        && isVerifiedUser()
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      // Pillar 1: Master Gate subcollection bound to parent meeting document
+      match /notes/{noteId} {
+        allow get: if isValidId(meetingId)
+          && isValidId(noteId)
+          && isVerifiedUser()
+          && get(/databases/$(database)/documents/meetings/$(meetingId)).data.ownerId == request.auth.uid;
+        allow list: if isValidId(meetingId)
+          && isVerifiedUser()
+          && get(/databases/$(database)/documents/meetings/$(meetingId)).data.ownerId == request.auth.uid;
+        allow create: if isValidId(meetingId)
+          && isValidId(noteId)
+          && isVerifiedUser()
+          && isValidMeetingNote(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/meetings/$(meetingId)).data.ownerId == request.auth.uid;
+        allow update: if isValidId(meetingId)
+          && isValidId(noteId)
+          && isVerifiedUser()
+          && isValidMeetingNote(incoming())
+          && existing().authorId == request.auth.uid
+          && incoming().authorId == existing().authorId
+          && incoming().authorName == existing().authorName
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt'])
+          && get(/databases/$(database)/documents/meetings/$(meetingId)).data.ownerId == request.auth.uid;
+        allow delete: if isValidId(meetingId)
+          && isValidId(noteId)
+          && isVerifiedUser()
+          && (resource == null || existing().authorId == request.auth.uid)
+          && get(/databases/$(database)/documents/meetings/$(meetingId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // Public non-PII app configuration (domain transition notice), writable only by Admin
+    match /appSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'domainTransition';
+      allow list: if false;
+      allow create: if isValidId(settingId)
+        && settingId == 'domainTransition'
+        && isAdmin()
+        && isValidDomainTransition(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId)
+        && settingId == 'domainTransition'
+        && isAdmin()
+        && isValidDomainTransition(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'oldBrandName', 'newBrandName', 'newDomain', 'startedAt', 'durationDays', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

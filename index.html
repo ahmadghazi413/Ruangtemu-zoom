@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <title>RapatOnline — Telekonferensi Sederhana</title>
+    <meta name="description" content="Aplikasi telekonferensi sederhana dengan video kamera, audio, berbagi layar atau tangkapan layar, rekaman rapat, dan pembaca suara." />
+    <meta property="og:title" content="RapatOnline — Telekonferensi Sederhana" />
+    <meta property="og:description" content="Aplikasi telekonferensi sederhana dengan video kamera, audio, berbagi layar atau tangkapan layar, rekaman rapat, dan pembaca suara." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body style="margin:0;background:#F8FAFC;color:#0F172A;font-family:system-ui,-apple-system,sans-serif;">
+    <div id="root">
+      <div id="rapat-boot-splash" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;background:#F8FAFC;color:#0F172A;">
+        <div id="rapat-boot-icon" style="width:48px;height:48px;border-radius:14px;background:#FFFFFF;border:1px solid #E2E8F0;box-shadow:0 4px 14px rgba(109,92,231,0.12);display:flex;align-items:center;justify-content:center;margin-bottom:16px;">
+          <svg viewBox="0 0 40 40" width="32" height="32" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="6" y="11" width="18" height="18" rx="4" fill="#6D5CE7"/>
+            <path d="M25.5 16L34 12V28L25.5 24V16Z" fill="#2BB8B3"/>
+          </svg>
+        </div>
+        <div style="width:28px;height:28px;border:3px solid #E2E8F0;border-top-color:#6D5CE7;border-radius:9999px;animation:rapatSpin 0.8s linear infinite;margin-bottom:12px;"></div>
+        <div id="rapat-boot-title" style="font-size:15px;font-weight:700;color:#0F172A;">Memuat Rapat<span style="color:#6D5CE7;">Online</span></div>
+        <div style="font-size:12px;color:#64748B;margin-top:4px;">Menyiapkan ruang rapat Anda</div>
+      </div>
+      <script>
+        if (window.location.hostname.toLowerCase().indexOf('ziiyou') !== -1) {
+          document.title = 'Zii You! — Telekonferensi Video';
+          var bt = document.getElementById('rapat-boot-title');
+          if (bt) bt.innerHTML = 'Memuat Zii <span style="color:#6D5CE7;">You!</span>';
+          var bi = document.getElementById('rapat-boot-icon');
+          if (bi) bi.innerHTML = '<svg viewBox="0 0 40 40" width="32" height="32" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M6 7H34L20.5 17.8H6V7Z" fill="#6D5CE7"/><path d="M19.5 22.2H34V33H6L19.5 22.2Z" fill="#2BB8B3"/></svg>';
+        }
+      </script>
+    </div>
+    <style>@keyframes rapatSpin{to{transform:rotate(360deg)}}</style>
+    <script>
+      (function () {
+        if (typeof globalThis === 'undefined') {
+          window.globalThis = window;
+        }
+        if (typeof Object.hasOwn !== 'function') {
+          Object.hasOwn = function (obj, prop) {
+            return obj != null && Object.prototype.hasOwnProperty.call(obj, prop);
+          };
+        }
+        if (!String.prototype.replaceAll) {
+          String.prototype.replaceAll = function (search, replacement) {
+            if (search instanceof RegExp) {
+              if (!search.global) throw new TypeError('replaceAll requires global RegExp');
+              return this.replace(search, replacement);
+            }
+            return this.split(String(search)).join(String(replacement));
+          };
+        }
+        if (!Array.prototype.at) {
+          Array.prototype.at = function (n) {
+            var k = Math.trunc(n) || 0;
+            if (k < 0) k += this.length;
+            return k < 0 || k >= this.length ? undefined : this[k];
+          };
+        }
+        if (!String.prototype.at) {
+          String.prototype.at = function (n) {
+            var k = Math.trunc(n) || 0;
+            if (k < 0) k += this.length;
+            return k < 0 || k >= this.length ? undefined : this.charAt(k);
+          };
+        }
+        if (typeof Promise !== 'undefined' && typeof Promise.withResolvers !== 'function') {
+          Promise.withResolvers = function () {
+            var resolve, reject;
+            var promise = new Promise(function (res, rej) {
+              resolve = res;
+              reject = rej;
+            });
+            return { promise: promise, resolve: resolve, reject: reject };
+          };
+        }
+        if (typeof URL !== 'undefined' && typeof URL.parse !== 'function') {
+          URL.parse = function (u, base) {
+            try {
+              return base !== undefined ? new URL(u, base) : new URL(u);
+            } catch (e) {
+              return null;
+            }
+          };
+        }
+        if (typeof Map !== 'undefined' && !Map.prototype.getOrInsertComputed) {
+          Map.prototype.getOrInsertComputed = function (k, cb) {
+            if (this.has(k)) return this.get(k);
+            var v = cb(k);
+            this.set(k, v);
+            return v;
+          };
+        }
+
+        var ua = navigator.userAgent || '';
+        var isInApp = /WhatsApp|Instagram|FBAN|FBAV|Line\/|TikTok|BytedanceWebview|Telegram/i.test(ua);
+        function showBootIssue(title, detail) {
+          if (window.__RAPAT_MOUNTED__) return;
+          var root = document.getElementById('root');
+          if (!root) return;
+          var extra = isInApp
+            ? '<p style="font-size:12px;color:#B45309;margin:8px 0 0;line-height:1.5;">Terdeteksi browser bawaan aplikasi (WhatsApp/IG/dll). Tekan menu titik tiga lalu pilih <b>Buka di Chrome / Safari</b> agar kamera &amp; halaman berjalan normal.</p>'
+            : '';
+          root.innerHTML =
+            '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#F8FAFC;color:#0F172A;">' +
+            '<div style="max-width:400px;width:100%;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;padding:20px;text-align:left;box-shadow:0 8px 24px rgba(15,23,42,0.06);">' +
+            '<div style="font-size:15px;font-weight:700;color:#0F172A;margin-bottom:8px;">' + title + '</div>' +
+            '<div style="font-size:12px;color:#475569;line-height:1.55;word-break:break-word;">' + detail + '</div>' +
+            extra +
+            '<button type="button" onclick="window.location.reload()" style="margin-top:14px;width:100%;height:38px;border:0;border-radius:8px;background:#6D5CE7;color:#fff;font-size:13px;font-weight:600;cursor:pointer;">Muat Ulang</button>' +
+            '</div></div>';
+        }
+        window.__rapatShowBootIssue = showBootIssue;
+        window.addEventListener('error', function (ev) {
+          if (window.__RAPAT_MOUNTED__) return;
+          var msg = (ev && ev.message) || 'Gagal memuat skrip aplikasi.';
+          showBootIssue('Halaman Gagal Dimuat', msg + ' Coba buka tautan ini langsung di Chrome atau Safari versi terbaru.');
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (window.__RAPAT_MOUNTED__) return;
+          var reason = ev && ev.reason;
+          var msg = (reason && (reason.message || String(reason))) || 'Gagal memproses skrip aplikasi.';
+          showBootIssue('Halaman Gagal Dimuat', msg + ' Coba buka tautan ini langsung di Chrome atau Safari.');
+        });
+        setTimeout(function () {
+          if (!window.__RAPAT_MOUNTED__) {
+            showBootIssue(
+              'Browser atau Koneksi Tidak Mendukung',
+              'Aplikasi gagal berjalan di browser ini atau koneksi terhambat. Perbarui Chrome/Safari atau buka tautan ini langsung di browser utama.'
+            );
+          }
+        }, 12000);
+      })();
+    </script>
+    <script
+      type="module"
+      src="/src/main.tsx"
+      onerror="window.__rapatShowBootIssue && window.__rapatShowBootIssue('Browser Terlalu Lama / Skrip Gagal Dimuat','Browser ini belum mendukung atau gagal memuat modul halaman. Gunakan Google Chrome atau Safari versi terbaru.')"
+    ></script>
+  </body>
+</html>
+

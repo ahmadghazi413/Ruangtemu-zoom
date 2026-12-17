@@ -1,0 +1,201 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil pengguna yang masuk menggunakan akun Google untuk menyimpan daftar dan jadwal ruang rapat.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pengguna Firebase Auth."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Nama tampilan pengguna di ruang rapat."
+        },
+        "photoUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "URL foto profil opsional dari Google Auth."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan profil (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan profil (server timestamp)."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "MeetingRecord": {
+      "title": "MeetingRecord",
+      "description": "Catatan dan jadwal ruang rapat tersimpan milik pengguna.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pemilik catatan rapat."
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9\\-_]+$",
+          "description": "Nama/kode unik ruang rapat tanpa spasi."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Judul ruang rapat."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "active", "ended"],
+          "description": "Status sesi atau jadwal rapat."
+        },
+        "participantCount": {
+          "type": "integer",
+          "description": "Jumlah peserta yang tercatat pada sesi."
+        },
+        "scheduledAt": {
+          "type": "integer",
+          "description": "Waktu jadwal rapat dalam epoch milidetik (opsional)."
+        },
+        "hasPassword": {
+          "type": "boolean",
+          "description": "Menandakan apakah ruang rapat dilindungi password."
+        },
+        "passcode": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Password ruang rapat opsional milik pemilik untuk kemudahan menyalin undangan."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan rapat (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan rapat (server timestamp)."
+        }
+      },
+      "required": ["ownerId", "roomCode", "title", "status", "participantCount", "createdAt", "updatedAt"]
+    },
+    "MeetingNote": {
+      "title": "MeetingNote",
+      "description": "Catatan atau ringkasan singkat yang disimpan dalam rapat.",
+      "type": "object",
+      "properties": {
+        "authorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pembuat catatan."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Nama pembuat catatan."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Isi catatan rapat."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan catatan (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan catatan (server timestamp)."
+        }
+      },
+      "required": ["authorId", "authorName", "content", "createdAt", "updatedAt"]
+    },
+    "DomainTransitionConfig": {
+      "title": "DomainTransitionConfig",
+      "description": "Pengaturan masa transisi perpindahan domain dari RapatOnline ke Zii You!",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Status aktif atau nonaktif masa transisi domain."
+        },
+        "oldBrandName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Nama brand lama sebelum pindah."
+        },
+        "newBrandName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Nama brand baru tujuan."
+        },
+        "newDomain": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9.\\-]+$",
+          "description": "Nama domain baru tanpa protokol (misal ziiyou.com)."
+        },
+        "startedAt": {
+          "type": "integer",
+          "description": "Epoch milidetik dimulainya masa transisi."
+        },
+        "durationDays": {
+          "type": "integer",
+          "description": "Durasi transisi dalam hari (misal 30 hari)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan konfigurasi (server timestamp)."
+        }
+      },
+      "required": ["enabled", "oldBrandName", "newBrandName", "newDomain", "startedAt", "durationDays", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profil privat pengguna yang terautentikasi."
+    },
+    "/meetings/{meetingId}": {
+      "schema": { "$ref": "#/entities/MeetingRecord" },
+      "description": "Jadwal, riwayat, dan ruang rapat tersimpan milik pengguna."
+    },
+    "/meetings/{meetingId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/MeetingNote" },
+      "description": "Catatan rapat yang terikat pada dokumen meetings induk."
+    },
+    "/appSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/DomainTransitionConfig" },
+      "description": "Konfigurasi publik non-PII aplikasi (seperti pengaturan transisi domain) yang hanya dapat diubah oleh Admin."
+    }
+  }
+}

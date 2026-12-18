@@ -6,8 +6,8 @@ on:
       app_url:
         description: 'URL Website Aplikasi (contoh: https://ziiyou.com atau URL Cloud Run)'
         required: false
-        default: 'https://ais-pre-alvyl253my2o2xwtsnnj4v-125735184603.asia-southeast1.run.app'
-      app_name:
+        default: 'https://ziiyou.web.id'
+      app_name: 'ZiiYou!'
         description: 'Nama Aplikasi Desktop'
         required: false
         default: 'ziiyou!!'

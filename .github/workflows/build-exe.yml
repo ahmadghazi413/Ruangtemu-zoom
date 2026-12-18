@@ -1,0 +1,52 @@
+name: Build Windows App (.exe)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: 'URL Website Aplikasi (contoh: https://ziiyou.com atau URL Cloud Run)'
+        required: true
+        default: 'https://ais-pre-alvyl253my2o2xwtsnnj4v-125735184603.asia-southeast1.run.app'
+      app_name:
+        description: 'Nama Aplikasi Desktop'
+        required: true
+        default: 'Zii You'
+
+jobs:
+  build-windows:
+    name: Build Windows EXE
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Compile Windows EXE App
+        shell: bash
+        run: |
+          mkdir -p output
+          npx --yes nativefier \
+            --name "${{ github.event.inputs.app_name }}" \
+            "${{ github.event.inputs.app_url }}" \
+            --platform windows \
+            --arch x64 \
+            --width 1280 \
+            --height 820 \
+            --min-width 750 \
+            --min-height 550 \
+            --internal-urls ".*" \
+            --file-download-options '{"saveAs":true}' \
+            --tray \
+            output/
+
+      - name: Upload Windows App (.zip) Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zii-You-Windows-x64
+          path: output/
+          retention-days: 14

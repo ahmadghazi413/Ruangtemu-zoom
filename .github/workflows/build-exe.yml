@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       app_url:
-        description: 'URL Website Aplikasi (contoh: https://ziiyou.web.id atau URL Cloud Run)'
+        description: 'URL Website Aplikasi (contoh: https://ziiyou.com atau URL Cloud Run)'
         required: false
         default: 'https://ais-pre-alvyl253my2o2xwtsnnj4v-125735184603.asia-southeast1.run.app'
       app_name:
         description: 'Nama Aplikasi Desktop'
         required: false
-        default: ZiiYou
+        default: 'ziiyou!!'
   push:
     branches:
       - main
@@ -39,7 +39,7 @@ jobs:
           INPUT_NAME: ${{ github.event.inputs.app_name }}
         run: |
           TARGET_URL="${INPUT_URL:-https://ais-pre-alvyl253my2o2xwtsnnj4v-125735184603.asia-southeast1.run.app}"
-          TARGET_NAME="${INPUT_NAME:-Zii You}"
+          TARGET_NAME="${INPUT_NAME:-ziiyou!!}"
           echo "Building EXE for $TARGET_NAME at $TARGET_URL..."
 
           mkdir -p output
@@ -60,6 +60,6 @@ jobs:
       - name: Upload Windows App (.zip) Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Zii-You-Windows-x64
+          name: ziiyou-Windows-x64
           path: output/
           retention-days: 14

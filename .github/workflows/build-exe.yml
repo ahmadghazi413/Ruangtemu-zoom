@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       app_url:
-        description: 'URL Website Aplikasi (contoh: https://ziiyou.com atau URL Cloud Run)'
+        description: 'URL Website Aplikasi (contoh: https://ziiyou.web.id)'
         required: false
         default: 'https://ziiyou.web.id'
-      app_name: 'ZiiYou!'
+      app_name:
         description: 'Nama Aplikasi Desktop'
         required: false
         default: 'ziiyou!!'
@@ -17,6 +17,7 @@ on:
       - master
     paths:
       - '.github/workflows/build-exe.yml'
+      - 'assets/icon.ico'
 
 jobs:
   build-windows:
@@ -38,14 +39,21 @@ jobs:
           INPUT_URL: ${{ github.event.inputs.app_url }}
           INPUT_NAME: ${{ github.event.inputs.app_name }}
         run: |
-          TARGET_URL="${INPUT_URL:-https://ais-pre-alvyl253my2o2xwtsnnj4v-125735184603.asia-southeast1.run.app}"
+          TARGET_URL="${INPUT_URL:-https://ziiyou.web.id}"
           TARGET_NAME="${INPUT_NAME:-ziiyou!!}"
           echo "Building EXE for $TARGET_NAME at $TARGET_URL..."
+
+          ICON_ARG=""
+          if [ -f assets/icon.ico ]; then
+            ICON_ARG="--icon assets/icon.ico"
+            echo "Pakai ikon assets/icon.ico"
+          else
+            echo "assets/icon.ico tidak ada, pakai ikon bawaan"
+          fi
 
           mkdir -p output
           npx --yes nativefier \
             --name "$TARGET_NAME" \
-            "$TARGET_URL" \
             --platform windows \
             --arch x64 \
             --width 1280 \
@@ -55,6 +63,8 @@ jobs:
             --internal-urls ".*" \
             --file-download-options '{"saveAs":true}' \
             --tray \
+            $ICON_ARG \
+            "$TARGET_URL" \
             output/
 
       - name: Upload Windows App (.zip) Artifact

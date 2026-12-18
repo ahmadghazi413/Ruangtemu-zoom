@@ -4,13 +4,13 @@ import {
   VideoOff,
   Mic,
   MicOff,
-  Copy,
   Check,
   RefreshCw,
   Plus,
   LogIn,
   LogOut,
   Trash2,
+  ArrowLeft,
   ArrowUpRight,
   Calendar,
   Lock,
@@ -22,23 +22,42 @@ import {
   X,
   SlidersHorizontal,
   Sparkles,
+  Sun,
+  Moon,
+  Film,
+  Download,
+  Clock,
+  Mail,
+  Globe,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { useAudioLevel } from '../hooks/useAudioLevel';
-import type { CameraAspectRatio, DomainTransitionConfig, MeetingRecord, ScheduledInviteInfo, VirtualBgMode } from '../types';
+import type {
+  CameraAspectRatio,
+  DomainTransitionConfig,
+  MeetingRecord,
+  RecordedClip,
+  ScheduledInviteInfo,
+  SiteAnnouncementConfig,
+  VirtualBgMode,
+} from '../types';
 import { BackgroundModal } from './BackgroundModal';
 import { AdminModal } from './AdminModal';
 import type { DomainTransitionPreviewMode } from './DomainTransitionOverlay';
-import { ZiiYouLogo, getActiveBrandName } from './ZiiYouLogo';
+import { ZiiYouLogo, getActiveBrandName, isZiiYouBrandActive } from './ZiiYouLogo';
 import { PoweredByBadge } from './PoweredByBadge';
-import { getInitials } from '../utils/audio';
+import { formatBytes, formatDuration, generateRoomSuffix, getInitials } from '../utils/audio';
 import {
+  ROOM_CODE_PREFIX,
   buildInviteUrl,
+  combineRoomWithPrefix,
+  extractRoomSuffix,
   formatInviteMessage,
-  formatScheduleDateTime,
-  normalizeRoomInput,
+  formatScheduleRange,
   toDateTimeLocalValue,
 } from '../utils/invite';
+import { formatRemainingRetention } from '../utils/recordingStorage';
+import { getDateLocale, tr, type AppLang } from '../utils/i18n';
 
 
 interface PreJoinLobbyProps {
@@ -51,6 +70,7 @@ interface PreJoinLobbyProps {
   meetingTitle: string;
   onMeetingTitleChange: (title: string) => void;
   scheduledAt?: number;
+  scheduledEndAt?: number;
   incomingInvite: ScheduledInviteInfo | null;
   roomError: string | null;
   onClearRoomError: () => void;
@@ -70,13 +90,14 @@ interface PreJoinLobbyProps {
   onEnsureMedia: () => Promise<void> | void;
   onStopMedia: () => void;
   onRetryMedia: () => void;
-  onJoin: () => void;
-  onNewMeeting: () => void;
+  onJoin: (overrideRoomCode?: string) => void;
+  onNewMeeting: (overrideRoomCode?: string) => void;
   onScheduleMeeting: (params: {
     title: string;
     roomCode: string;
     password: string;
     scheduledAt: number;
+    scheduledEndAt?: number;
   }) => Promise<MeetingRecord>;
   mediaRevision?: number;
   user: User | null;
@@ -89,6 +110,14 @@ interface PreJoinLobbyProps {
   meetingsLoading: boolean;
   onJoinSavedMeeting: (meeting: MeetingRecord) => void;
   onDeleteSavedMeeting: (meetingId: string) => void;
+  recordings: RecordedClip[];
+  onDeleteRecording: (id: string) => void;
+  autoStoppedNotice?: string | null;
+  onClearAutoStoppedNotice?: () => void;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+  lang?: AppLang;
+  onToggleLang?: () => void;
   bgMode: VirtualBgMode;
   blurAmount: number;
   bgImageUrl: string | null;
@@ -110,27 +139,29 @@ interface PreJoinLobbyProps {
   onSpectateRoom: (roomCode: string, passcode?: string) => void;
   onTransitionSaved?: (config: DomainTransitionConfig) => void;
   onPreviewTransition?: (mode: DomainTransitionPreviewMode, draftConfig: DomainTransitionConfig) => void;
+  onAnnouncementSaved?: (config: SiteAnnouncementConfig) => void;
+  onPreviewAnnouncement?: (draftConfig: SiteAnnouncementConfig) => void;
   openAdminTrigger?: number;
 }
 
-type LobbyModal = 'none' | 'new' | 'join' | 'schedule' | 'login';
+type LobbyModal = 'none' | 'new' | 'join' | 'schedule' | 'login' | 'recordings';
 
-function defaultScheduleInput(): string {
-  const d = new Date(Date.now() + 60 * 60 * 1000);
+function defaultScheduleInput(offsetHours = 1): string {
+  const d = new Date(Date.now() + offsetHours * 60 * 60 * 1000);
   d.setMinutes(0, 0, 0);
   return toDateTimeLocalValue(d.getTime());
 }
 
-function formatLiveClock(date: Date): string {
-  return date.toLocaleTimeString('id-ID', {
+function formatLiveClock(date: Date, lang: AppLang): string {
+  return date.toLocaleTimeString(getDateLocale(lang), {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
   });
 }
 
-function formatLiveDate(date: Date): string {
-  return date.toLocaleDateString('id-ID', {
+function formatLiveDate(date: Date, lang: AppLang): string {
+  return date.toLocaleDateString(getDateLocale(lang), {
     weekday: 'long',
     day: 'numeric',
     month: 'long',
@@ -148,6 +179,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   meetingTitle,
   onMeetingTitleChange,
   scheduledAt,
+  scheduledEndAt,
   incomingInvite,
   roomError,
   onClearRoomError,
@@ -181,6 +213,14 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   meetingsLoading,
   onJoinSavedMeeting,
   onDeleteSavedMeeting,
+  recordings,
+  onDeleteRecording,
+  autoStoppedNotice,
+  onClearAutoStoppedNotice,
+  theme,
+  onToggleTheme,
+  lang = 'id',
+  onToggleLang,
   bgMode,
   blurAmount,
   bgImageUrl,
@@ -202,6 +242,8 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   onSpectateRoom,
   onTransitionSaved,
   onPreviewTransition,
+  onAnnouncementSaved,
+  onPreviewAnnouncement,
   openAdminTrigger = 0,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -210,6 +252,12 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   );
   const [bgModalOpen, setBgModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const [logoCheckedById, setLogoCheckedById] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [user?.photoURL]);
 
   useEffect(() => {
     if (openAdminTrigger > 0) {
@@ -217,14 +265,26 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     }
   }, [openAdminTrigger]);
   const [now, setNow] = useState(() => new Date());
-  const [copiedHeader, setCopiedHeader] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
 
+  // New meeting auto-generated room suffix (locked ziiyou- prefix)
+  const [newRoomSuffix, setNewRoomSuffix] = useState(() => generateRoomSuffix());
+  const [newRoomError, setNewRoomError] = useState<string | null>(null);
+
+  // Join room suffix state (keeps prefix ziiyou- locked & non-editable)
+  const [joinSuffix, setJoinSuffix] = useState(() => {
+    if (incomingInvite?.roomCode) return extractRoomSuffix(incomingInvite.roomCode);
+    if (roomError && roomCode) return extractRoomSuffix(roomCode);
+    return '';
+  });
+  const [joinFieldError, setJoinFieldError] = useState<string | null>(null);
+
   // Schedule form state
   const [schedTitle, setSchedTitle] = useState('');
-  const [schedDateTime, setSchedDateTime] = useState(defaultScheduleInput);
-  const [schedRoom, setSchedRoom] = useState(() => roomCode);
+  const [schedDateTime, setSchedDateTime] = useState(() => defaultScheduleInput(1));
+  const [schedEndDateTime, setSchedEndDateTime] = useState(() => defaultScheduleInput(2));
+  const [schedRoomSuffix, setSchedRoomSuffix] = useState(() => extractRoomSuffix(roomCode) || generateRoomSuffix());
   const [schedPassword, setSchedPassword] = useState('');
   const [schedBusy, setSchedBusy] = useState(false);
   const [schedNotice, setSchedNotice] = useState<string | null>(null);
@@ -243,9 +303,12 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   // Re-open join modal automatically if a server room error arrives
   useEffect(() => {
     if (roomError) {
+      if (roomCode) {
+        setJoinSuffix(extractRoomSuffix(roomCode));
+      }
       setActiveModal('join');
     }
-  }, [roomError]);
+  }, [roomError, roomCode]);
 
   const closeModal = () => {
     if (activeModal === 'new' || activeModal === 'join') {
@@ -285,9 +348,21 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   }, [activeModal, localStream, camOn, mediaRevision, isPcDevice, cameraAspect]);
 
   const openModal = (modal: LobbyModal) => {
+    if (modal === 'new') {
+      setNewRoomError(null);
+      setNewRoomSuffix(generateRoomSuffix());
+    }
     if (modal === 'schedule') {
       setSchedNotice(null);
-      setSchedRoom((prev) => prev || roomCode);
+      setSchedRoomSuffix((prev) => prev || extractRoomSuffix(roomCode) || generateRoomSuffix());
+    }
+    if (modal === 'join') {
+      setJoinFieldError(null);
+      if (incomingInvite?.roomCode) {
+        setJoinSuffix(extractRoomSuffix(incomingInvite.roomCode));
+      } else if (!roomError) {
+        setJoinSuffix('');
+      }
     }
     if (modal !== 'join') {
       onClearRoomError();
@@ -298,37 +373,21 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     }
   };
 
-  const handleCopyInvite = async () => {
-    const cleanRoom = normalizeRoomInput(roomCode) || 'ruang-utama';
-    const url = buildInviteUrl({ roomCode: cleanRoom, title: meetingTitle, scheduledAt });
-    const text = formatInviteMessage({
-      title: meetingTitle,
-      roomCode: cleanRoom,
-      scheduledAt,
-      password: roomPassword,
-      url,
-    });
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedHeader(true);
-      setTimeout(() => setCopiedHeader(false), 2000);
-    } catch {
-      // ignore
-    }
-  };
-
   const handleCopyMeetingShare = async (m: MeetingRecord) => {
     const url = buildInviteUrl({
       roomCode: m.roomCode,
       title: m.title,
       scheduledAt: m.scheduledAt,
+      scheduledEndAt: m.scheduledEndAt,
     });
     const text = formatInviteMessage({
       title: m.title,
       roomCode: m.roomCode,
       scheduledAt: m.scheduledAt,
+      scheduledEndAt: m.scheduledEndAt,
       password: m.passcode,
       url,
+      lang,
     });
     try {
       await navigator.clipboard.writeText(text);
@@ -342,13 +401,41 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   const handleSubmitNew = (e: React.FormEvent) => {
     e.preventDefault();
     onClearRoomError();
-    onNewMeeting();
+    setNewRoomError(null);
+    const cleanSuffix = extractRoomSuffix(newRoomSuffix);
+    if (cleanSuffix.length < 3) {
+      setNewRoomError(
+        tr(
+          lang,
+          'Isi minimal 3 karakter (angka atau huruf) setelah ziiyou-.',
+          'Enter at least 3 characters (numbers or letters) after ziiyou-.',
+        ),
+      );
+      return;
+    }
+    const fullCode = combineRoomWithPrefix(cleanSuffix);
+    onRoomCodeChange(fullCode);
+    onNewMeeting(fullCode);
   };
 
   const handleSubmitJoin = (e: React.FormEvent) => {
     e.preventDefault();
     onClearRoomError();
-    onJoin();
+    setJoinFieldError(null);
+    const cleanSuffix = extractRoomSuffix(joinSuffix);
+    if (cleanSuffix.length < 3) {
+      setJoinFieldError(
+        tr(
+          lang,
+          'Isi minimal 3 karakter (huruf atau angka) setelah ziiyou-.',
+          'Enter at least 3 characters (letters or numbers) after ziiyou-.',
+        ),
+      );
+      return;
+    }
+    const fullCode = combineRoomWithPrefix(cleanSuffix);
+    onRoomCodeChange(fullCode);
+    onJoin(fullCode);
   };
 
   const handleSubmitSchedule = async (e: React.FormEvent) => {
@@ -356,22 +443,43 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     setSchedNotice(null);
     const parsedTime = new Date(schedDateTime).getTime();
     if (!Number.isFinite(parsedTime) || parsedTime <= 0) {
-      setSchedNotice('Pilih tanggal dan jam rapat yang valid.');
+      setSchedNotice(tr(lang, 'Pilih tanggal dan jam mulai rapat yang valid.', 'Select a valid start date and time.'));
       return;
     }
-    const cleanRoom = normalizeRoomInput(schedRoom);
-    if (cleanRoom.length < 3) {
-      setSchedNotice('Nama ruangan minimal 3 karakter (tanpa spasi).');
+
+    let parsedEndTime: number | undefined;
+    if (schedEndDateTime.trim()) {
+      const candidateEnd = new Date(schedEndDateTime).getTime();
+      if (!Number.isFinite(candidateEnd) || candidateEnd <= parsedTime) {
+        setSchedNotice(
+          tr(
+            lang,
+            'Perkiraan jam selesai harus lebih lambat dari jam mulai.',
+            'Estimated end time must be later than start time.',
+          ),
+        );
+        return;
+      }
+      parsedEndTime = candidateEnd;
+    }
+
+    const cleanSuffix = extractRoomSuffix(schedRoomSuffix);
+    if (cleanSuffix.length < 3) {
+      setSchedNotice(
+        tr(lang, 'Kode ruangan minimal 3 karakter setelah ziiyou-.', 'Room code must be at least 3 characters after ziiyou-.'),
+      );
       return;
     }
+    const fullRoomCode = combineRoomWithPrefix(cleanSuffix);
 
     setSchedBusy(true);
     try {
       const created = await onScheduleMeeting({
-        title: schedTitle.trim() || `Rapat ${cleanRoom}`,
-        roomCode: cleanRoom,
+        title: schedTitle.trim() || `${tr(lang, 'Rapat', 'Meeting')} ${fullRoomCode}`,
+        roomCode: fullRoomCode,
         password: schedPassword.trim(),
         scheduledAt: parsedTime,
+        scheduledEndAt: parsedEndTime,
       });
       setLastCreatedSchedule(created);
       onRoomCodeChange(created.roomCode);
@@ -381,9 +489,17 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
       }
       setSchedTitle('');
       setSchedPassword('');
-      setSchedNotice('Jadwal rapat tersimpan. Bagikan link atau kode ruangan ke peserta.');
+      setSchedNotice(
+        tr(
+          lang,
+          'Jadwal rapat tersimpan. Bagikan link atau kode ruangan ke peserta.',
+          'Meeting scheduled. Share the link or room code with participants.',
+        ),
+      );
     } catch (err) {
-      setSchedNotice(err instanceof Error ? err.message : 'Gagal menyimpan jadwal rapat.');
+      setSchedNotice(
+        err instanceof Error ? err.message : tr(lang, 'Gagal menyimpan jadwal rapat.', 'Failed to save meeting schedule.'),
+      );
     } finally {
       setSchedBusy(false);
     }
@@ -391,7 +507,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
 
   const renderCameraPreview = () => (
     <div className="space-y-2.5">
-      <div className="relative aspect-video short-landscape:max-h-[38dvh] w-full rounded-xl overflow-hidden bg-black border border-slate-200">
+      <div className="relative aspect-video short-landscape:max-h-[38dvh] w-full rounded-xl overflow-hidden bg-black border border-slate-200 dark:border-zinc-700">
         {localStream && camOn ? (
           isPcDevice && cameraAspect === '4:3' ? (
             <div className="w-full h-full flex items-center justify-center bg-black overflow-hidden">
@@ -415,14 +531,14 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
             />
           )
         ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center gap-2.5 p-4 text-center bg-gradient-to-br from-violet-50 via-white to-teal-50">
-            <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-br from-[#6D5CE7]/15 to-[#2BB8B3]/20 border border-[#6D5CE7]/30 flex items-center justify-center text-xl font-bold text-[#5B46E5]">
-              {getInitials(name || 'Anda')}
+          <div className="w-full h-full flex flex-col items-center justify-center gap-2.5 p-4 text-center bg-gradient-to-br from-violet-50 via-white to-teal-50 dark:from-zinc-900 dark:via-zinc-950 dark:to-zinc-900">
+            <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-br from-[#6D5CE7]/15 to-[#2BB8B3]/20 border border-[#6D5CE7]/30 flex items-center justify-center text-xl font-bold text-[#5B46E5] dark:text-[#9D8DF1]">
+              {getInitials(name || tr(lang, 'Anda', 'You'))}
             </div>
-            <p className="text-xs text-slate-600 max-w-xs">
+            <p className="text-xs text-slate-600 dark:text-zinc-400 max-w-xs">
               {mediaLoading
-                ? 'Meminta izin kamera & mikrofon...'
-                : mediaError || 'Kamera dimatikan. Anda dapat menyalakan kamera kapan saja.'}
+                ? tr(lang, 'Meminta izin kamera & mikrofon...', 'Requesting camera & mic permissions...')
+                : mediaError || tr(lang, 'Kamera dimatikan. Anda dapat menyalakan kamera kapan saja.', 'Camera is off. You can turn it on anytime.')}
             </p>
             {!mediaLoading && (mediaError || !localStream?.getTracks().some((t) => t.readyState === 'live')) && (
               <button
@@ -430,7 +546,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                 onClick={onRetryMedia}
                 className="px-3 py-1.5 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-xs font-medium text-white transition-colors cursor-pointer"
               >
-                Aktifkan Kamera & Mikrofon
+                {tr(lang, 'Aktifkan Kamera & Mikrofon', 'Enable Camera & Mic')}
               </button>
             )}
           </div>
@@ -439,10 +555,10 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
         <div className="absolute inset-x-0 bottom-0 p-2 sm:p-3 bg-gradient-to-t from-slate-900/80 via-slate-900/40 to-transparent flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <span className="px-2 py-0.5 rounded bg-slate-900/75 text-[11px] font-medium text-white truncate max-w-[110px] sm:max-w-[140px]">
-              {name.trim() || 'Peserta'}
+              {name.trim() || tr(lang, 'Peserta', 'Participant')}
             </span>
             {micOn && (
-              <div className="w-10 sm:w-12 h-1.5 rounded-full bg-white/25 overflow-hidden shrink-0" aria-label="Level mikrofon">
+              <div className="w-10 sm:w-12 h-1.5 rounded-full bg-white/25 overflow-hidden shrink-0" aria-label={tr(lang, 'Level mikrofon', 'Mic level')}>
                 <div
                   className="h-full bg-[#34D399] transition-transform duration-75 origin-left"
                   style={{ transform: `scaleX(${Math.max(0.08, audioLevel)})` }}
@@ -481,7 +597,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
             <button
               type="button"
               onClick={() => setBgModalOpen(true)}
-              title="Ubah latar belakang video"
+              title={tr(lang, 'Ubah latar belakang video', 'Change video background')}
               className={`h-7 sm:h-8 px-2 sm:px-2.5 rounded-lg inline-flex items-center gap-1 text-[11px] sm:text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 bgMode !== 'none'
                   ? 'bg-[#6D5CE7] hover:bg-[#5B46E5] text-white'
@@ -489,8 +605,8 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
               }`}
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Efek Latar</span>
-              <span className="sm:hidden">Latar</span>
+              <span className="hidden sm:inline">{tr(lang, 'Efek Latar', 'Background')}</span>
+              <span className="sm:hidden">{tr(lang, 'Latar', 'Bg')}</span>
             </button>
           </div>
         </div>
@@ -499,29 +615,29 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
       {(videoDevices.length > 0 || audioDevices.length > 0) && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <select
-            aria-label="Pilih kamera"
+            aria-label={tr(lang, 'Pilih kamera', 'Select camera')}
             value={selectedCamId}
             onChange={(e) => onSelectCam(e.target.value)}
-            className="h-9 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:border-[#6D5CE7]"
+            className="h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7]"
           >
-            {videoDevices.length === 0 && <option value="">Kamera default</option>}
+            {videoDevices.length === 0 && <option value="">{tr(lang, 'Kamera default', 'Default camera')}</option>}
             {videoDevices.map((d, i) => (
               <option key={d.deviceId || i} value={d.deviceId}>
-                {d.label || `Kamera ${i + 1}`}
+                {d.label || `${tr(lang, 'Kamera', 'Camera')} ${i + 1}`}
               </option>
             ))}
           </select>
 
           <select
-            aria-label="Pilih mikrofon"
+            aria-label={tr(lang, 'Pilih mikrofon', 'Select microphone')}
             value={selectedMicId}
             onChange={(e) => onSelectMic(e.target.value)}
-            className="h-9 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 focus:outline-none focus:border-[#6D5CE7]"
+            className="h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7]"
           >
-            {audioDevices.length === 0 && <option value="">Mikrofon default</option>}
+            {audioDevices.length === 0 && <option value="">{tr(lang, 'Mikrofon default', 'Default microphone')}</option>}
             {audioDevices.map((d, i) => (
               <option key={d.deviceId || i} value={d.deviceId}>
-                {d.label || `Mikrofon ${i + 1}`}
+                {d.label || `${tr(lang, 'Mikrofon', 'Microphone')} ${i + 1}`}
               </option>
             ))}
           </select>
@@ -529,14 +645,14 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
       )}
 
       {isPcDevice && onChangeCameraAspect && (
-        <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 px-3 py-2">
           <div className="min-w-0">
-            <p className="text-xs font-medium text-slate-800">Rasio Kamera (PC)</p>
-            <p className="text-[11px] text-slate-500 truncate">
-              Tampilan tetap 16:9; pilih 4:3 agar tidak tertarik
+            <p className="text-xs font-medium text-slate-800 dark:text-slate-100">{tr(lang, 'Rasio Kamera (PC)', 'Camera Aspect Ratio (PC)')}</p>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+              {tr(lang, 'Tampilan tetap 16:9; pilih 4:3 agar tidak tertarik', 'Display stays 16:9; choose 4:3 to prevent stretching')}
             </p>
           </div>
-          <div className="inline-flex items-center rounded-md bg-white border border-slate-200 p-0.5 shrink-0">
+          <div className="inline-flex items-center rounded-md bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 p-0.5 shrink-0">
             {(['16:9', '4:3'] as const).map((ratio) => {
               const active = cameraAspect === ratio;
               return (
@@ -547,7 +663,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                   className={`h-6 px-2.5 rounded text-[11px] font-semibold transition-colors cursor-pointer ${
                     active
                       ? 'bg-[#6D5CE7] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {ratio}
@@ -560,108 +676,209 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     </div>
   );
 
+  const renderRoomPrefixInput = (
+    suffixValue: string,
+    onChangeSuffix: (nextSuffix: string) => void,
+    options?: {
+      onRandom?: () => void;
+      randomLabel?: string;
+      focusColorClass?: string;
+      required?: boolean;
+    },
+  ) => (
+    <div className="flex items-center gap-2">
+      <div
+        className={`flex-1 h-10 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 flex items-stretch overflow-hidden transition-colors ${
+          options?.focusColorClass || 'focus-within:border-[#10B981]'
+        }`}
+      >
+        <div
+          aria-label={tr(lang, 'Prefix ruang terkunci', 'Locked room prefix')}
+          className="px-2.5 sm:px-3 bg-slate-200/80 dark:bg-zinc-800 border-r border-slate-200 dark:border-zinc-700 flex items-center text-xs sm:text-sm font-mono font-semibold text-slate-700 dark:text-zinc-200 select-none shrink-0"
+        >
+          {ROOM_CODE_PREFIX}
+        </div>
+        <input
+          type="text"
+          value={suffixValue}
+          onChange={(e) => onChangeSuffix(extractRoomSuffix(e.target.value))}
+          placeholder="xxxx"
+          maxLength={36}
+          autoComplete="off"
+          spellCheck={false}
+          required={options?.required}
+          className="flex-1 min-w-0 h-full px-3 bg-transparent text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none"
+        />
+      </div>
+      {options?.onRandom && (
+        <button
+          type="button"
+          onClick={options.onRandom}
+          title={options.randomLabel || tr(lang, 'Acak nomor ruangan', 'Randomize room number')}
+          className="h-10 px-3 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-white hover:border-slate-300 dark:hover:border-zinc-600 transition-colors cursor-pointer shrink-0 inline-flex items-center gap-1.5 text-xs font-medium"
+        >
+          <RefreshCw className="w-4 h-4" />
+          {options.randomLabel && <span className="hidden sm:inline">{options.randomLabel}</span>}
+        </button>
+      )}
+    </div>
+  );
+
+  const nowMs = now.getTime();
+
   return (
-    <div className="min-h-dvh max-h-dvh h-dvh bg-[#F8FAFC] text-slate-900 flex flex-col overflow-hidden sm:overflow-y-auto">
-
-
-      <header className="w-full border-b border-slate-200 bg-white shrink-0">
-        <div className="max-w-[1060px] mx-auto px-3 sm:px-6 h-12 sm:h-14 short-landscape:h-10 flex items-center justify-between gap-2 sm:gap-3">
+    <div className="flex-1 min-h-0 bg-[#F8FAFC] dark:bg-[#09090B] text-slate-900 dark:text-slate-100 flex flex-col overflow-y-auto transition-colors duration-200">
+      <header className="w-full border-b border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0 transition-colors">
+        <div className="max-w-[1060px] mx-auto px-3 sm:px-6 h-13 sm:h-15 short-landscape:h-11 flex items-center justify-between gap-2 sm:gap-3">
           <ZiiYouLogo
             className="w-6 h-6 sm:w-8 sm:h-8 short-landscape:w-6 short-landscape:h-6 shrink-0"
             showWordmark
             size="responsive"
           />
 
-          <nav className="hidden md:flex items-center gap-5 text-xs font-medium text-slate-600">
+          <nav className="hidden lg:flex items-center gap-5 text-xs font-medium text-slate-600 dark:text-zinc-300">
             <button
               type="button"
               onClick={() => openModal('new')}
-              className="hover:text-[#6D5CE7] transition-colors whitespace-nowrap cursor-pointer"
+              className="hover:text-[#6D5CE7] dark:hover:text-[#9D8DF1] transition-colors whitespace-nowrap cursor-pointer"
             >
-              Rapat Baru
+              {tr(lang, 'Rapat Baru', 'New Meeting')}
             </button>
             <button
               type="button"
               onClick={() => openModal('join')}
-              className="hover:text-[#0D9488] transition-colors whitespace-nowrap cursor-pointer"
+              className="hover:text-[#0D9488] dark:hover:text-[#2DD4BF] transition-colors whitespace-nowrap cursor-pointer"
             >
-              Gabung Ruang
+              {tr(lang, 'Gabung Ruang', 'Join Room')}
             </button>
             <button
               type="button"
               onClick={() => openModal('schedule')}
-              className="hover:text-[#6D5CE7] transition-colors whitespace-nowrap cursor-pointer"
+              className="hover:text-[#6D5CE7] dark:hover:text-[#9D8DF1] transition-colors whitespace-nowrap cursor-pointer"
             >
-              Jadwalkan
+              {tr(lang, 'Jadwalkan', 'Schedule')}
             </button>
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleCopyInvite}
-              className="h-8 px-2.5 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {copiedHeader ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
-              <span className="hidden sm:inline">{copiedHeader ? 'Undangan Disalin' : 'Salin Undangan'}</span>
-            </button>
-
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {authReady && (
               <>
                 {user?.email === 'ahmadghazi413@gmail.com' && (
                   <button
                     type="button"
                     onClick={() => setAdminModalOpen(true)}
-                    title="Dashboard Admin & Spectator"
-                    className="h-8 px-2.5 rounded-lg border border-[#6D5CE7]/30 bg-violet-50 hover:bg-violet-100 text-xs font-semibold text-[#6D5CE7] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    title={tr(lang, 'Setting, Analytics & Spectator', 'Settings, Analytics & Spectator')}
+                    className="h-8 px-2.5 rounded-lg border border-[#6D5CE7]/30 bg-violet-50 dark:bg-violet-950/60 hover:bg-violet-100 dark:hover:bg-violet-900/60 text-xs font-semibold text-[#6D5CE7] dark:text-[#A78BFA] inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Admin</span>
+                    <span className="hidden sm:inline">{tr(lang, 'Setting', 'Settings')}</span>
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => openModal('login')}
-                  className="h-8 px-2.5 sm:px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <span className="w-5 h-5 rounded-md bg-gradient-to-br from-[#6D5CE7]/15 to-[#2BB8B3]/20 text-[#5B46E5] text-[10px] font-bold flex items-center justify-center shrink-0">
-                    {getInitials(user?.displayName || name || 'T')}
-                  </span>
-                  <span className="max-w-[100px] truncate">
-                    {user ? user.displayName || 'Akun Google' : 'Tamu'}
-                  </span>
-                </button>
+                {user ? (
+                  <button
+                    type="button"
+                    onClick={() => openModal('login')}
+                    title={user.email || user.displayName || tr(lang, 'Akun Google', 'Google Account')}
+                    className="h-9 sm:h-10 px-2 sm:px-2.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 inline-flex items-center gap-2 transition-colors shrink-0 cursor-pointer max-w-[180px] sm:max-w-[230px]"
+                  >
+                    {user.photoURL && !avatarFailed ? (
+                      <img
+                        src={user.photoURL}
+                        alt={user.displayName || tr(lang, 'Foto profil', 'Profile photo')}
+                        referrerPolicy="no-referrer"
+                        onError={() => setAvatarFailed(true)}
+                        className="w-7 h-7 rounded-full object-cover border border-slate-200 dark:border-zinc-700 shrink-0"
+                      />
+                    ) : (
+                      <span className="w-7 h-7 rounded-full bg-gradient-to-br from-[#6D5CE7]/20 to-[#2BB8B3]/25 text-[#5B46E5] dark:text-[#A78BFA] text-[11px] font-bold flex items-center justify-center shrink-0 border border-[#6D5CE7]/25">
+                        {getInitials(user.displayName || user.email || 'U')}
+                      </span>
+                    )}
+                    <div className="min-w-0 text-left leading-tight">
+                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {user.displayName || tr(lang, 'Akun Google', 'Google Account')}
+                      </p>
+                      {user.email && (
+                        <p className="text-[10px] text-slate-500 dark:text-zinc-400 truncate">
+                          {user.email}
+                        </p>
+                      )}
+                    </div>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => openModal('login')}
+                    className="h-8 sm:h-9 px-3 sm:px-3.5 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-xs font-semibold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <LogIn className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#9D8DF1]" />
+                    <span>Login</span>
+                  </button>
+                )}
               </>
             )}
           </div>
         </div>
       </header>
 
-      {/* Main Home Canvas: Compact 4-box action row on mobile / 2x2 grid on desktop + Clock & Schedule panel */}
+      {/* Auto-stopped 30-min / 24h Recording Retention Notice */}
+      {autoStoppedNotice && (
+        <div className="max-w-[980px] w-full mx-auto px-3 sm:px-6 pt-3 shrink-0">
+          <div className="rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/70 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="truncate sm:whitespace-normal">{autoStoppedNotice}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {recordings.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openModal('recordings')}
+                  className="h-7 px-2.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  {tr(lang, 'Buka Hasil Rekaman', 'Open Recordings')}
+                </button>
+              )}
+              {onClearAutoStoppedNotice && (
+                <button
+                  type="button"
+                  onClick={onClearAutoStoppedNotice}
+                  aria-label={tr(lang, 'Tutup pemberitahuan', 'Close notice')}
+                  className="text-amber-700 dark:text-amber-300 hover:opacity-75 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Home Canvas */}
       <main className="flex-1 flex flex-col justify-center px-3 sm:px-6 py-2 sm:py-6 short-landscape:py-1 min-h-0 overflow-y-auto sm:overflow-visible">
         <div className="w-full max-w-[980px] mx-auto grid grid-cols-1 landscape:grid-cols-12 lg:grid-cols-12 gap-3 sm:gap-6 lg:gap-10 items-center">
-          {/* Left: 4-Box Grid (1 single compact row on mobile, 2x2 on desktop) */}
+          {/* Left: 4-Box Grid */}
           <section
-            aria-label="Menu utama rapat"
+            aria-label={tr(lang, 'Menu utama rapat', 'Main meeting menu')}
             className="landscape:col-span-5 lg:col-span-5 flex flex-col items-center justify-center"
           >
             <div className="grid grid-cols-4 gap-2 sm:gap-3 lg:grid-cols-2 lg:gap-x-8 lg:gap-y-7 short-landscape:gap-x-3 short-landscape:gap-y-1 w-full max-w-full sm:max-w-[360px] lg:max-w-[320px] mx-auto">
-              {/* Box 1: New Meeting (High-Contrast Warm Orange Focal Anchor) */}
+              {/* Box 1: New Meeting */}
               <button
                 type="button"
                 onClick={() => openModal('new')}
                 className="group flex flex-col items-center gap-1.5 sm:gap-2.5 short-landscape:gap-1 rounded-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EA580C] focus-visible:ring-offset-2 cursor-pointer"
               >
-                <div className="w-12 h-12 sm:w-16 sm:h-16 lg:w-full lg:aspect-square rounded-xl sm:rounded-2xl lg:rounded-[22px] short-landscape:rounded-xl bg-gradient-to-br from-[#FF7A2F] to-[#EA580C] group-hover:from-[#F96B1E] group-hover:to-[#DC4A09] group-active:scale-[0.97] ring-1.5 sm:ring-2 ring-[#FF7A2F]/30 ring-offset-1 sm:ring-offset-2 ring-offset-[#F8FAFC] shadow-sm lg:shadow-[0_12px_28px_rgba(234,88,12,0.34)] flex items-center justify-center transition-all duration-150">
+                <div className="w-12 h-12 sm:w-16 sm:h-16 lg:w-full lg:aspect-square rounded-xl sm:rounded-2xl lg:rounded-[22px] short-landscape:rounded-xl bg-gradient-to-br from-[#FF7A2F] to-[#EA580C] group-hover:from-[#F96B1E] group-hover:to-[#DC4A09] group-active:scale-[0.97] ring-1.5 sm:ring-2 ring-[#FF7A2F]/30 ring-offset-1 sm:ring-offset-2 ring-offset-[#F8FAFC] dark:ring-offset-[#09090B] shadow-sm lg:shadow-[0_12px_28px_rgba(234,88,12,0.34)] flex items-center justify-center transition-all duration-150">
                   <Video className="w-6 h-6 sm:w-8 sm:h-8 lg:w-11 lg:h-11 short-landscape:w-6 short-landscape:h-6 text-white fill-white/95" />
                 </div>
-                <span className="text-[11px] sm:text-xs lg:text-sm short-landscape:text-[11px] font-bold text-slate-900 group-hover:text-[#EA580C] whitespace-nowrap transition-colors text-center">
-                  Rapat Baru
+                <span className="text-[11px] sm:text-xs lg:text-sm short-landscape:text-[11px] font-bold text-slate-900 dark:text-slate-100 group-hover:text-[#EA580C] whitespace-nowrap transition-colors text-center">
+                  {tr(lang, 'Rapat Baru', 'New Meeting')}
                 </span>
               </button>
 
-              {/* Box 2: Join (Logo Teal-Green) */}
+              {/* Box 2: Join */}
               <button
                 type="button"
                 onClick={() => openModal('join')}
@@ -672,26 +889,26 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                     <Plus className="w-4 h-4 sm:w-5 sm:h-5 lg:w-7 lg:h-7 stroke-[2.75]" />
                   </div>
                 </div>
-                <span className="text-[11px] sm:text-xs lg:text-sm short-landscape:text-[11px] font-semibold text-slate-800 group-hover:text-[#0D9488] whitespace-nowrap text-center">
-                  Gabung
+                <span className="text-[11px] sm:text-xs lg:text-sm short-landscape:text-[11px] font-semibold text-slate-800 dark:text-slate-200 group-hover:text-[#0D9488] whitespace-nowrap text-center">
+                  {tr(lang, 'Gabung', 'Join')}
                 </span>
               </button>
 
-              {/* Box 3: Schedule (Crisp White Card with Purple accent) */}
+              {/* Box 3: Schedule */}
               <button
                 type="button"
                 onClick={() => openModal('schedule')}
                 className="group flex flex-col items-center gap-1.5 sm:gap-2.5 short-landscape:gap-1 focus:outline-none cursor-pointer"
               >
-                <div className="w-12 h-12 sm:w-16 sm:h-16 lg:w-full lg:aspect-square rounded-xl sm:rounded-2xl lg:rounded-[22px] short-landscape:rounded-xl bg-white group-hover:bg-violet-50/70 group-active:scale-[0.97] border border-slate-200 group-hover:border-[#6D5CE7]/50 shadow-xs lg:shadow-[0_8px_22px_rgba(15,23,42,0.06)] flex items-center justify-center transition-all">
-                  <Calendar className="w-6 h-6 sm:w-8 sm:h-8 lg:w-11 lg:h-11 short-landscape:w-6 short-landscape:h-6 text-[#6D5CE7] stroke-[2]" />
+                <div className="w-12 h-12 sm:w-16 sm:h-16 lg:w-full lg:aspect-square rounded-xl sm:rounded-2xl lg:rounded-[22px] short-landscape:rounded-xl bg-white dark:bg-zinc-900 group-hover:bg-violet-50/70 dark:group-hover:bg-zinc-800 group-active:scale-[0.97] border border-slate-200 dark:border-zinc-800 group-hover:border-[#6D5CE7]/50 shadow-xs lg:shadow-[0_8px_22px_rgba(15,23,42,0.06)] flex items-center justify-center transition-all">
+                  <Calendar className="w-6 h-6 sm:w-8 sm:h-8 lg:w-11 lg:h-11 short-landscape:w-6 short-landscape:h-6 text-[#6D5CE7] dark:text-[#9D8DF1] stroke-[2]" />
                 </div>
-                <span className="text-[11px] sm:text-xs lg:text-sm short-landscape:text-[11px] font-semibold text-slate-800 group-hover:text-[#6D5CE7] whitespace-nowrap text-center">
-                  Jadwal
+                <span className="text-[11px] sm:text-xs lg:text-sm short-landscape:text-[11px] font-semibold text-slate-800 dark:text-slate-200 group-hover:text-[#6D5CE7] dark:group-hover:text-[#9D8DF1] whitespace-nowrap text-center">
+                  {tr(lang, 'Jadwal', 'Schedule')}
                 </span>
               </button>
 
-              {/* Box 4: Login / Akun (White with Green or Purple) */}
+              {/* Box 4: Login / Akun */}
               <button
                 type="button"
                 onClick={() => openModal('login')}
@@ -701,32 +918,31 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                   className={`w-12 h-12 sm:w-16 sm:h-16 lg:w-full lg:aspect-square rounded-xl sm:rounded-2xl lg:rounded-[22px] short-landscape:rounded-xl group-active:scale-[0.97] border flex items-center justify-center transition-all ${
                     user
                       ? 'bg-[#6D5CE7] group-hover:bg-[#5B46E5] border-[#6D5CE7] shadow-xs lg:shadow-[0_10px_24px_rgba(109,92,231,0.24)]'
-                      : 'bg-white group-hover:bg-teal-50/70 border-slate-200 group-hover:border-[#2BB8B3]/60 shadow-xs lg:shadow-[0_8px_22px_rgba(15,23,42,0.06)]'
+                      : 'bg-white dark:bg-zinc-900 group-hover:bg-teal-50/70 dark:group-hover:bg-zinc-800 border-slate-200 dark:border-zinc-800 group-hover:border-[#2BB8B3]/60 shadow-xs lg:shadow-[0_8px_22px_rgba(15,23,42,0.06)]'
                   }`}
                 >
                   {user ? (
                     <UserRound className="w-6 h-6 sm:w-8 sm:h-8 lg:w-11 lg:h-11 short-landscape:w-6 short-landscape:h-6 text-white stroke-[2]" />
                   ) : (
-                    <LogIn className="w-6 h-6 sm:w-8 sm:h-8 lg:w-11 lg:h-11 short-landscape:w-6 short-landscape:h-6 text-[#0D9488] stroke-[2]" />
+                    <LogIn className="w-6 h-6 sm:w-8 sm:h-8 lg:w-11 lg:h-11 short-landscape:w-6 short-landscape:h-6 text-[#0D9488] dark:text-[#2DD4BF] stroke-[2]" />
                   )}
                 </div>
-                <span className="text-[11px] sm:text-xs lg:text-sm short-landscape:text-[11px] font-semibold text-slate-800 group-hover:text-[#0D9488] whitespace-nowrap text-center">
-                  {user ? 'Akun' : 'Login'}
+                <span className="text-[11px] sm:text-xs lg:text-sm short-landscape:text-[11px] font-semibold text-slate-800 dark:text-slate-200 group-hover:text-[#0D9488] whitespace-nowrap text-center">
+                  {user ? tr(lang, 'Akun', 'Account') : 'Login'}
                 </span>
               </button>
             </div>
           </section>
 
-          {/* Right: White Clock Hero + Upcoming/Saved Schedule Card */}
-          <section className="landscape:col-span-7 lg:col-span-7 rounded-2xl bg-white border border-slate-200 shadow-sm overflow-hidden flex flex-col">
-            {/* Live Clock & Quick Audio/Video Preview Header */}
-            <div className="p-3 sm:p-6 short-landscape:p-2.5 bg-gradient-to-br from-[#F5F3FF] via-white to-[#F0FDFA] border-b border-slate-200 flex items-center justify-between gap-2 sm:gap-4">
+          {/* Right: Clock Hero + Upcoming/Saved Schedule Card */}
+          <section className="landscape:col-span-7 lg:col-span-7 rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-sm overflow-hidden flex flex-col transition-colors">
+            <div className="p-3 sm:p-6 short-landscape:p-2.5 bg-gradient-to-br from-[#F5F3FF] via-white to-[#F0FDFA] dark:from-zinc-900 dark:via-zinc-900 dark:to-zinc-800/80 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-2 sm:gap-4">
               <div>
-                <div className="text-2xl sm:text-5xl short-landscape:text-2xl font-semibold tracking-tight text-slate-900 tabular-nums leading-none">
-                  {formatLiveClock(now)}
+                <div className="text-2xl sm:text-5xl short-landscape:text-2xl font-semibold tracking-tight text-slate-900 dark:text-white tabular-nums leading-none">
+                  {formatLiveClock(now, lang)}
                 </div>
-                <p className="text-[11px] sm:text-sm text-slate-600 mt-1">
-                  {formatLiveDate(now)}
+                <p className="text-[11px] sm:text-sm text-slate-600 dark:text-zinc-400 mt-1">
+                  {formatLiveDate(now, lang)}
                 </p>
               </div>
 
@@ -734,29 +950,34 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                 <button
                   type="button"
                   onClick={() => openModal('new')}
-                  className="h-7 sm:h-8 px-2 sm:px-3 rounded-lg bg-white hover:bg-violet-50 border border-slate-200 hover:border-[#6D5CE7]/40 text-[11px] sm:text-xs font-medium text-slate-800 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shadow-2xs"
+                  className="h-7 sm:h-8 px-2 sm:px-3 rounded-lg bg-white dark:bg-zinc-800 hover:bg-violet-50 dark:hover:bg-zinc-700 border border-slate-200 dark:border-zinc-700 hover:border-[#6D5CE7]/40 text-[11px] sm:text-xs font-medium text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shadow-2xs"
                 >
-                  <SlidersHorizontal className="w-3 sm:w-3.5 h-3 sm:h-3.5 text-[#6D5CE7]" />
-                  <span>Tes Kamera & Audio</span>
+                  <SlidersHorizontal className="w-3 sm:w-3.5 h-3 sm:h-3.5 text-[#6D5CE7] dark:text-[#9D8DF1]" />
+                  <span>{tr(lang, 'Tes Kamera & Audio', 'Test Camera & Audio')}</span>
                 </button>
-                <span className="text-[10px] sm:text-[11px] text-slate-500">
-                  {user ? `Masuk: ${user.displayName || 'Google'}` : 'Mode Tamu (Guest)'}
+                <span className="text-[10px] sm:text-[11px] text-slate-500 dark:text-zinc-400">
+                  {user
+                    ? `${tr(lang, 'Masuk', 'Signed in')}: ${user.displayName || user.email || 'Google'}`
+                    : tr(lang, 'Belum login', 'Not signed in')}
                 </span>
               </div>
             </div>
 
-            {/* Incoming Invite Banner when opened from a shared URL */}
             {incomingInvite && (
-              <div className="px-5 py-3.5 bg-violet-50/80 border-b border-violet-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="px-5 py-3.5 bg-violet-50/80 dark:bg-violet-950/40 border-b border-violet-200 dark:border-violet-800/60 flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#6D5CE7]">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#6D5CE7] dark:text-[#A78BFA]">
                     <Calendar className="w-3.5 h-3.5 shrink-0" />
-                    <span>Undangan Rapat{incomingInvite.title ? `: ${incomingInvite.title}` : ''}</span>
+                    <span>
+                      {tr(lang, 'Undangan Rapat', 'Meeting Invitation')}
+                      {incomingInvite.title ? `: ${incomingInvite.title}` : ''}
+                    </span>
                   </div>
-                  <p className="text-[11px] text-slate-600">
-                    Ruang: <span className="font-mono text-slate-900 font-semibold">{incomingInvite.roomCode}</span>
+                  <p className="text-[11px] text-slate-600 dark:text-zinc-300">
+                    {tr(lang, 'Ruang', 'Room')}:{' '}
+                    <span className="font-mono text-slate-900 dark:text-white font-semibold">{incomingInvite.roomCode}</span>
                     {incomingInvite.scheduledAt
-                      ? ` · ${formatScheduleDateTime(incomingInvite.scheduledAt)}`
+                      ? ` · ${formatScheduleRange(incomingInvite.scheduledAt, incomingInvite.scheduledEndAt, lang)}`
                       : ''}
                   </p>
                 </div>
@@ -765,7 +986,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                   onClick={() => openModal('join')}
                   className="h-8 px-3 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  Gabung Ruang
+                  {tr(lang, 'Gabung Ruang', 'Join Room')}
                 </button>
               </div>
             )}
@@ -774,28 +995,43 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
             <div className="p-3 sm:p-5 short-landscape:p-2.5 flex-1 flex flex-col gap-2 sm:gap-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-xs sm:text-sm font-semibold text-slate-900">Jadwal Rapat</h2>
-                  <p className="text-[10px] sm:text-[11px] text-slate-500">
+                  <h2 className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {tr(lang, 'Jadwal Rapat', 'Meeting Schedule')}
+                  </h2>
+                  <p className="text-[10px] sm:text-[11px] text-slate-500 dark:text-zinc-400">
                     {user
-                      ? 'Tersimpan di akun Google Anda.'
-                      : 'Tersimpan di perangkat ini. Masuk Google untuk sinkronisasi cloud.'}
+                      ? tr(lang, 'Tersimpan di akun Google Anda.', 'Saved to your Google account.')
+                      : tr(
+                          lang,
+                          'Tersimpan di perangkat ini. Login Google untuk sinkronisasi cloud.',
+                          'Saved on this device. Sign in with Google for cloud sync.',
+                        )}
                   </p>
                 </div>
-                <span className="text-[11px] sm:text-xs text-slate-500 tabular-nums shrink-0">
-                  {meetingsLoading ? 'Memuat...' : `${meetings.length} ruang`}
+                <span className="text-[11px] sm:text-xs text-slate-500 dark:text-zinc-400 tabular-nums shrink-0">
+                  {meetingsLoading
+                    ? tr(lang, 'Memuat...', 'Loading...')
+                    : `${meetings.length} ${tr(lang, 'ruang', meetings.length === 1 ? 'room' : 'rooms')}`}
                 </span>
               </div>
 
               {meetingsLoading ? (
                 <div className="space-y-2">
                   {[1, 2].map((n) => (
-                    <div key={n} className="h-12 sm:h-16 rounded-xl bg-slate-100 border border-slate-200 animate-pulse" />
+                    <div
+                      key={n}
+                      className="h-12 sm:h-16 rounded-xl bg-slate-100 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 animate-pulse"
+                    />
                   ))}
                 </div>
               ) : meetings.length === 0 ? (
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 sm:p-5 text-center space-y-2 my-auto">
-                  <p className="text-[11px] sm:text-xs text-slate-600">
-                    Belum ada jadwal rapat. Buat jadwal baru lalu bagikan link ke peserta.
+                <div className="rounded-xl bg-slate-50 dark:bg-zinc-950/60 border border-slate-200 dark:border-zinc-800 p-3 sm:p-5 text-center space-y-2 my-auto">
+                  <p className="text-[11px] sm:text-xs text-slate-600 dark:text-zinc-400">
+                    {tr(
+                      lang,
+                      'Belum ada jadwal rapat. Buat jadwal baru lalu bagikan link ke peserta.',
+                      'No scheduled meetings yet. Create a schedule and share the link with participants.',
+                    )}
                   </p>
                   <button
                     type="button"
@@ -803,42 +1039,48 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                     className="h-7 sm:h-9 px-3 sm:px-4 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-[11px] sm:text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
                     <Calendar className="w-3 sm:w-3.5 h-3 sm:h-3.5" />
-                    <span>Buat Jadwal Rapat</span>
+                    <span>{tr(lang, 'Buat Jadwal Rapat', 'Schedule a Meeting')}</span>
                   </button>
                 </div>
               ) : (
                 <div className="space-y-1.5 sm:space-y-2 max-h-[140px] sm:max-h-[270px] short-landscape:max-h-[140px] overflow-y-auto pr-1">
                   {meetings.slice(0, 10).map((m) => {
                     const statusLabel =
-                      m.status === 'scheduled' ? 'Terjadwal' : m.status === 'active' ? 'Aktif' : 'Selesai';
+                      m.status === 'scheduled'
+                        ? tr(lang, 'Terjadwal', 'Scheduled')
+                        : m.status === 'active'
+                          ? tr(lang, 'Aktif', 'Active')
+                          : tr(lang, 'Selesai', 'Ended');
                     const statusColor =
                       m.status === 'scheduled'
-                        ? 'text-[#6D5CE7]'
+                        ? 'text-[#6D5CE7] dark:text-[#A78BFA]'
                         : m.status === 'active'
-                          ? 'text-[#0D9488]'
-                          : 'text-slate-400';
+                          ? 'text-[#0D9488] dark:text-[#2DD4BF]'
+                          : 'text-slate-400 dark:text-zinc-500';
                     return (
                       <div
                         key={m.id}
-                        className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 flex items-center justify-between gap-3"
+                        className="rounded-xl bg-slate-50 dark:bg-zinc-950/70 border border-slate-200 dark:border-zinc-800 px-3.5 py-2.5 flex items-center justify-between gap-3"
                       >
                         <div className="min-w-0 space-y-0.5">
                           <div className="flex items-center gap-2">
-                            <p className="text-xs font-semibold text-slate-900 truncate">{m.title}</p>
+                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">{m.title}</p>
                             <span className={`text-[11px] font-semibold shrink-0 ${statusColor}`}>
                               {statusLabel}
                             </span>
                           </div>
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500">
-                            <span className="font-mono text-slate-700 truncate">{m.roomCode}</span>
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 dark:text-zinc-400">
+                            <span className="font-mono text-slate-700 dark:text-zinc-200 truncate">{m.roomCode}</span>
                             {m.hasPassword && (
-                              <span className="inline-flex items-center gap-1 text-amber-600">
+                              <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
                                 <Lock className="w-3 h-3" />
                                 <span>Password</span>
                               </span>
                             )}
                             {m.scheduledAt && m.scheduledAt > 0 && (
-                              <span className="truncate">{formatScheduleDateTime(m.scheduledAt)}</span>
+                              <span className="truncate">
+                                {formatScheduleRange(m.scheduledAt, m.scheduledEndAt, lang)}
+                              </span>
                             )}
                           </div>
                         </div>
@@ -847,32 +1089,36 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                           <button
                             type="button"
                             onClick={() => handleCopyMeetingShare(m)}
-                            title="Bagikan undangan rapat"
-                            className="h-8 px-2.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+                            title={tr(lang, 'Bagikan undangan rapat', 'Share meeting invite')}
+                            className="h-8 px-2.5 rounded-lg bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
                           >
                             {copiedId === m.id ? (
                               <Check className="w-3.5 h-3.5 text-[#10B981]" />
                             ) : (
-                              <Share2 className="w-3.5 h-3.5 text-slate-500" />
+                              <Share2 className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />
                             )}
-                            <span className="hidden sm:inline">{copiedId === m.id ? 'Disalin' : 'Bagikan'}</span>
+                            <span className="hidden sm:inline">
+                              {copiedId === m.id ? tr(lang, 'Disalin', 'Copied') : tr(lang, 'Bagikan', 'Share')}
+                            </span>
                           </button>
 
                           <button
                             type="button"
                             onClick={() => onJoinSavedMeeting(m)}
-                            title="Masuk ke ruang ini"
+                            title={tr(lang, 'Masuk ke ruang ini', 'Enter this room')}
                             className="h-8 px-2.5 sm:px-3 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-white text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
                           >
-                            <span>{m.status === 'scheduled' ? 'Mulai' : 'Buka'}</span>
+                            <span>
+                              {m.status === 'scheduled' ? tr(lang, 'Mulai', 'Start') : tr(lang, 'Buka', 'Open')}
+                            </span>
                             <ArrowUpRight className="w-3.5 h-3.5" />
                           </button>
 
                           <button
                             type="button"
                             onClick={() => onDeleteSavedMeeting(m.id)}
-                            title="Hapus jadwal"
-                            className="h-8 w-8 rounded-lg bg-white hover:bg-red-50 border border-slate-200 hover:border-red-200 text-slate-400 hover:text-red-600 flex items-center justify-center transition-colors cursor-pointer"
+                            title={tr(lang, 'Hapus jadwal', 'Delete schedule')}
+                            className="h-8 w-8 rounded-lg bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/60 border border-slate-200 dark:border-zinc-700 hover:border-red-200 dark:hover:border-red-800 text-slate-400 hover:text-red-600 flex items-center justify-center transition-colors cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -887,9 +1133,65 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
         </div>
       </main>
 
-      {/* Footer Attribution */}
-      <footer className="w-full border-t border-slate-200 bg-white px-3 sm:px-6 py-2 sm:py-3.5 short-landscape:py-1.5 shrink-0">
-        <div className="max-w-[1060px] mx-auto flex flex-row items-center justify-between gap-2 text-[10px] sm:text-xs text-slate-500">
+      {/* Bottom-Right Language Switcher (EN <-> ID) & Day/Night Theme Toggle just above Footer */}
+      <div className="w-full px-3 sm:px-6 pb-2 short-landscape:pb-1 shrink-0">
+        <div className="max-w-[1060px] mx-auto flex justify-end items-center gap-2">
+          {onToggleLang && (
+            <button
+              type="button"
+              onClick={onToggleLang}
+              aria-label={lang === 'id' ? 'Switch language to English' : 'Ganti bahasa ke Indonesia'}
+              title={lang === 'id' ? 'Switch to English (EN)' : 'Ganti ke Bahasa Indonesia (ID)'}
+              className="h-8 px-2.5 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-xs inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-700 dark:text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Globe className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#A78BFA]" />
+              <span>{lang === 'id' ? 'EN' : 'ID'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={
+              theme === 'dark'
+                ? tr(lang, 'Ubah ke latar putih (siang hari)', 'Switch to light background (day mode)')
+                : tr(lang, 'Ubah ke latar hitam (malam hari)', 'Switch to dark background (night mode)')
+            }
+            title={
+              theme === 'dark'
+                ? tr(lang, 'Mode Siang (Latar Putih)', 'Day Mode (Light Background)')
+                : tr(lang, 'Mode Malam (Latar Hitam)', 'Night Mode (Dark Background)')
+            }
+            className="h-8 px-2 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-xs inline-flex items-center gap-1.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <span
+              className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
+                theme === 'light'
+                  ? 'bg-amber-100 text-amber-600'
+                  : 'text-zinc-500'
+              }`}
+            >
+              <Sun className="w-3.5 h-3.5" />
+            </span>
+            <span
+              className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
+                theme === 'dark'
+                  ? 'bg-[#6D5CE7] text-white'
+                  : 'text-slate-400'
+              }`}
+            >
+              <Moon className="w-3.5 h-3.5" />
+            </span>
+            <span className="pr-1.5 text-slate-700 dark:text-zinc-200">
+              {theme === 'dark' ? tr(lang, 'Malam', 'Night') : tr(lang, 'Siang', 'Day')}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* Footer Attribution (Lobby only) */}
+      <footer className="w-full border-t border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-3 sm:px-6 pt-2.5 pb-4 sm:pt-3.5 sm:pb-6 short-landscape:py-1.5 shrink-0 transition-colors">
+        <div className="max-w-[1060px] mx-auto flex flex-row items-center justify-between gap-2 text-[10px] sm:text-xs text-slate-500 dark:text-zinc-400">
           <div className="flex items-center gap-1.5">
             <PoweredByBadge compact />
           </div>
@@ -905,32 +1207,49 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5"
+          className="fixed inset-0 z-50 bg-slate-900/50 dark:bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5"
           onClick={closeModal}
         >
           <div
-            className="w-full max-w-[480px] max-h-[92dvh] overflow-y-auto rounded-2xl bg-white border border-slate-200 shadow-2xl"
+            className="w-full max-w-[500px] max-h-[92dvh] overflow-y-auto rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Modal Header */}
-            <div className="sticky top-0 z-10 bg-white/95 backdrop-blur-xs px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+            <div className="sticky top-0 z-10 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xs px-5 py-4 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
+                {activeModal === 'recordings' && (
+                  <button
+                    type="button"
+                    onClick={() => openModal('login')}
+                    aria-label={tr(lang, 'Kembali ke Akun', 'Back to Account')}
+                    title={tr(lang, 'Kembali ke Akun', 'Back to Account')}
+                    className="w-7 h-7 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-slate-100 flex items-center justify-center transition-colors cursor-pointer"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                )}
                 {activeModal === 'new' && <Video className="w-4 h-4 text-[#EA580C]" />}
                 {activeModal === 'join' && <Plus className="w-4 h-4 text-[#10B981]" />}
                 {activeModal === 'schedule' && <Calendar className="w-4 h-4 text-[#6D5CE7]" />}
                 {activeModal === 'login' && <UserRound className="w-4 h-4 text-[#10B981]" />}
-                <h2 className="text-sm font-semibold text-slate-900">
-                  {activeModal === 'new' && 'Mulai Rapat Baru'}
-                  {activeModal === 'join' && 'Gabung ke Rapat'}
-                  {activeModal === 'schedule' && 'Jadwalkan Rapat'}
-                  {activeModal === 'login' && 'Masuk Akun / Mode Tamu'}
+                {activeModal === 'recordings' && <Film className="w-4 h-4 text-[#6D5CE7]" />}
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {activeModal === 'new' && tr(lang, 'Mulai Rapat Baru', 'Start New Meeting')}
+                  {activeModal === 'join' && tr(lang, 'Gabung ke Rapat', 'Join a Meeting')}
+                  {activeModal === 'schedule' && tr(lang, 'Jadwalkan Rapat', 'Schedule Meeting')}
+                  {activeModal === 'login' &&
+                    (user
+                      ? tr(lang, 'Akun Google Saya', 'My Google Account')
+                      : tr(lang, 'Login Akun / Mode Tamu', 'Account Login / Guest Mode'))}
+                  {activeModal === 'recordings' &&
+                    `${tr(lang, 'Hasil Rekaman & Unduh', 'Recordings & Downloads')} (${recordings.length})`}
                 </h2>
               </div>
               <button
                 type="button"
                 onClick={closeModal}
-                aria-label="Tutup jendela"
-                className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                aria-label={tr(lang, 'Tutup jendela', 'Close dialog')}
+                className="w-8 h-8 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 flex items-center justify-center transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -943,55 +1262,91 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                   {renderCameraPreview()}
 
                   <label className="block space-y-1">
-                    <span className="text-xs font-medium text-slate-700">Nama Tampilan</span>
+                    <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                      {tr(lang, 'Nama Tampilan', 'Display Name')}
+                    </span>
                     <input
                       type="text"
                       value={name}
                       onChange={(e) => onNameChange(e.target.value)}
-                      placeholder="Masukkan nama Anda"
+                      placeholder={tr(lang, 'Masukkan nama Anda', 'Enter your name')}
                       maxLength={40}
                       required
-                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#EA580C] focus:bg-white"
+                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#EA580C] focus:bg-white dark:focus:bg-zinc-900"
                     />
                   </label>
 
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                        {tr(lang, 'Kode / Nomor Ruangan', 'Room Code / Number')}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {tr(lang, 'Angka otomatis', 'Auto-generated')}
+                      </span>
+                    </div>
+                    {renderRoomPrefixInput(
+                      newRoomSuffix,
+                      (nextSuffix) => {
+                        setNewRoomError(null);
+                        setNewRoomSuffix(nextSuffix);
+                      },
+                      {
+                        onRandom: () => {
+                          setNewRoomError(null);
+                          setNewRoomSuffix(generateRoomSuffix());
+                        },
+                        randomLabel: tr(lang, 'Acak', 'Shuffle'),
+                        focusColorClass: 'focus-within:border-[#EA580C]',
+                        required: true,
+                      },
+                    )}
+                    {newRoomError && (
+                      <p className="text-[11px] text-red-600 dark:text-red-400 pt-0.5">{newRoomError}</p>
+                    )}
+                  </div>
+
                   {user && (
                     <label className="block space-y-1">
-                      <span className="text-xs font-medium text-slate-700">Judul Rapat (opsional)</span>
+                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                        {tr(lang, 'Judul Rapat (opsional)', 'Meeting Title (optional)')}
+                      </span>
                       <input
                         type="text"
                         value={meetingTitle}
                         onChange={(e) => onMeetingTitleChange(e.target.value)}
-                        placeholder="Contoh: Diskusi Tim Mingguan"
+                        placeholder={tr(lang, 'Contoh: Diskusi Tim Mingguan', 'e.g., Weekly Team Sync')}
                         maxLength={80}
-                        className="w-full h-10 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#EA580C] focus:bg-white"
+                        className="w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#EA580C] focus:bg-white dark:focus:bg-zinc-900"
                       />
                     </label>
                   )}
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-700 flex items-center gap-1">
+                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-300 flex items-center gap-1">
                         <Lock className="w-3 h-3 text-slate-400" />
-                        <span>Password Ruangan</span>
+                        <span>{tr(lang, 'Password Ruangan', 'Room Password')}</span>
                       </span>
-                      <span className="text-[11px] text-slate-500">Anti-tabrakan (opsional)</span>
+                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {tr(lang, 'Anti-tabrakan (opsional)', 'Optional')}
+                      </span>
                     </div>
                     <div className="relative">
                       <input
                         type={showPassword ? 'text' : 'password'}
                         value={roomPassword}
                         onChange={(e) => onRoomPasswordChange(e.target.value)}
-                        placeholder="Kosongkan jika tanpa password"
+                        placeholder={tr(lang, 'Kosongkan jika tanpa password', 'Leave blank for no password')}
                         maxLength={64}
                         autoComplete="off"
-                        className="w-full h-10 pl-3.5 pr-10 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#EA580C] focus:bg-white"
+                        className="w-full h-10 pl-3.5 pr-10 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#EA580C] focus:bg-white dark:focus:bg-zinc-900"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((v) => !v)}
-                        aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        aria-label={showPassword ? tr(lang, 'Sembunyikan password', 'Hide password') : tr(lang, 'Tampilkan password', 'Show password')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
                       >
                         {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
@@ -1003,7 +1358,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                     className="w-full h-10 rounded-lg bg-gradient-to-r from-[#DE4F0B] to-[#C2410C] hover:from-[#C84308] hover:to-[#9A3412] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_6px_18px_rgba(194,65,12,0.28)] transition-all cursor-pointer"
                   >
                     <Video className="w-4 h-4" />
-                    <span>Mulai Rapat Baru</span>
+                    <span>{tr(lang, 'Mulai Rapat Baru', 'Start New Meeting')}</span>
                   </button>
                 </form>
               )}
@@ -1013,86 +1368,91 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                   {renderCameraPreview()}
 
                   {incomingInvite && (
-                    <div className="p-3 rounded-lg bg-violet-50 border border-violet-200 space-y-1">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[#6D5CE7]">
+                    <div className="p-3 rounded-lg bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800/60 space-y-1">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[#6D5CE7] dark:text-[#A78BFA]">
                         <Calendar className="w-3.5 h-3.5 shrink-0" />
-                        <span>Undangan Rapat{incomingInvite.scheduledAt ? ' Terjadwal' : ''}</span>
+                        <span>
+                          {incomingInvite.scheduledAt
+                            ? tr(lang, 'Undangan Rapat Terjadwal', 'Scheduled Meeting Invite')
+                            : tr(lang, 'Undangan Rapat', 'Meeting Invitation')}
+                        </span>
                       </div>
                       {incomingInvite.title && (
-                        <p className="text-xs font-medium text-slate-900">{incomingInvite.title}</p>
+                        <p className="text-xs font-medium text-slate-900 dark:text-slate-100">{incomingInvite.title}</p>
                       )}
                       {incomingInvite.scheduledAt && (
-                        <p className="text-[11px] text-slate-600">
-                          {formatScheduleDateTime(incomingInvite.scheduledAt)}
+                        <p className="text-[11px] text-slate-600 dark:text-zinc-300">
+                          {formatScheduleRange(incomingInvite.scheduledAt, incomingInvite.scheduledEndAt, lang)}
                         </p>
                       )}
                     </div>
                   )}
 
-                  {(authError || roomError) && (
-                    <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-start gap-2">
+                  {(authError || roomError || joinFieldError) && (
+                    <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
-                      <span>{roomError || authError}</span>
+                      <span>{joinFieldError || roomError || authError}</span>
                     </div>
                   )}
 
                   <label className="block space-y-1">
-                    <span className="text-xs font-medium text-slate-700">
-                      {user ? 'Nama Tampilan' : 'Nama Tamu Anda'}
+                    <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                      {user ? tr(lang, 'Nama Tampilan', 'Display Name') : tr(lang, 'Nama Anda', 'Your Name')}
                     </span>
                     <input
                       type="text"
                       value={name}
                       onChange={(e) => onNameChange(e.target.value)}
-                      placeholder="Masukkan nama Anda"
+                      placeholder={tr(lang, 'Masukkan nama Anda', 'Enter your name')}
                       maxLength={40}
                       required
-                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#10B981] focus:bg-white"
+                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#10B981] focus:bg-white dark:focus:bg-zinc-900"
                     />
                   </label>
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-700">Nama Ruangan</span>
-                      <span className="text-[11px] text-slate-500">Tanpa spasi</span>
+                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                        {tr(lang, 'Kode / Nomor Ruangan', 'Room Code / Number')}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {tr(lang, 'Isi bagian belakangnya saja', 'Enter suffix only')}
+                      </span>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={roomCode}
-                        onChange={(e) => {
+                    {renderRoomPrefixInput(
+                      joinSuffix,
+                      (nextSuffix) => {
+                        onClearRoomError();
+                        setJoinFieldError(null);
+                        setJoinSuffix(nextSuffix);
+                        if (nextSuffix) {
+                          onRoomCodeChange(combineRoomWithPrefix(nextSuffix));
+                        }
+                      },
+                      {
+                        onRandom: () => {
                           onClearRoomError();
-                          onRoomCodeChange(normalizeRoomInput(e.target.value));
-                        }}
-                        placeholder="contoh: rapat-tim-1"
-                        maxLength={48}
-                        minLength={3}
-                        autoComplete="off"
-                        spellCheck={false}
-                        required
-                        className="flex-1 h-10 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#10B981] focus:bg-white"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClearRoomError();
+                          setJoinFieldError(null);
+                          const suffix = generateRoomSuffix();
+                          setJoinSuffix(suffix);
+                          onRoomCodeChange(combineRoomWithPrefix(suffix));
                           onGenerateRoomCode();
-                        }}
-                        title="Acak nama ruangan"
-                        className="h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-slate-600 hover:text-slate-900 hover:border-slate-300 transition-colors cursor-pointer shrink-0"
-                      >
-                        <RefreshCw className="w-4 h-4" />
-                      </button>
-                    </div>
+                        },
+                        focusColorClass: 'focus-within:border-[#10B981]',
+                        required: true,
+                      },
+                    )}
                   </div>
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-700 flex items-center gap-1">
+                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-300 flex items-center gap-1">
                         <Lock className="w-3 h-3 text-slate-400" />
-                        <span>Password Ruangan</span>
+                        <span>{tr(lang, 'Password Ruangan', 'Room Password')}</span>
                       </span>
-                      <span className="text-[11px] text-slate-500">Anti-tabrakan (opsional)</span>
+                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {tr(lang, 'Anti-tabrakan (opsional)', 'Optional')}
+                      </span>
                     </div>
                     <div className="relative">
                       <input
@@ -1102,16 +1462,16 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                           onClearRoomError();
                           onRoomPasswordChange(e.target.value);
                         }}
-                        placeholder="Masukkan password ruang jika ada"
+                        placeholder={tr(lang, 'Masukkan password ruang jika ada', 'Enter room password if required')}
                         maxLength={64}
                         autoComplete="off"
-                        className="w-full h-10 pl-3.5 pr-10 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#10B981] focus:bg-white"
+                        className="w-full h-10 pl-3.5 pr-10 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#10B981] focus:bg-white dark:focus:bg-zinc-900"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((v) => !v)}
-                        aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        aria-label={showPassword ? tr(lang, 'Sembunyikan password', 'Hide password') : tr(lang, 'Tampilkan password', 'Show password')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
                       >
                         {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
@@ -1123,11 +1483,15 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                     className="w-full h-10 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
                     <LogIn className="w-4 h-4" />
-                    <span>Gabung Rapat</span>
+                    <span>{tr(lang, 'Gabung Rapat', 'Join Meeting')}</span>
                   </button>
 
-                  <p className="text-center text-[11px] text-slate-500">
-                    Kapasitas hingga 50 peserta per ruangan · Paginasi otomatis & hemat bandwidth
+                  <p className="text-center text-[11px] text-slate-500 dark:text-zinc-400">
+                    {tr(
+                      lang,
+                      'Kapasitas hingga 100 peserta per ruangan · Paginasi otomatis & hemat bandwidth',
+                      'Up to 100 participants per room · Auto-pagination & bandwidth saver',
+                    )}
                   </p>
                 </form>
               )}
@@ -1135,71 +1499,96 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
               {activeModal === 'schedule' && (
                 <form onSubmit={handleSubmitSchedule} className="space-y-3.5">
                   <label className="block space-y-1">
-                    <span className="text-xs font-medium text-slate-700">Judul Rapat</span>
+                    <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                      {tr(lang, 'Judul Rapat', 'Meeting Title')}
+                    </span>
                     <input
                       type="text"
                       value={schedTitle}
                       onChange={(e) => setSchedTitle(e.target.value)}
-                      placeholder="Contoh: Rapat Koordinasi Tim"
+                      placeholder={tr(lang, 'Contoh: Rapat Koordinasi Tim', 'e.g., Team Coordination Meeting')}
                       maxLength={80}
                       required
-                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#6D5CE7] focus:bg-white"
+                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#6D5CE7] focus:bg-white dark:focus:bg-zinc-900"
                     />
                   </label>
 
-                  <label className="block space-y-1">
-                    <span className="text-xs font-medium text-slate-700">Tanggal & Jam Rapat</span>
-                    <input
-                      type="datetime-local"
-                      value={schedDateTime}
-                      onChange={(e) => setSchedDateTime(e.target.value)}
-                      required
-                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 focus:outline-none focus:border-[#6D5CE7] focus:bg-white"
-                    />
-                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                        {tr(lang, 'Tanggal & Jam Mulai', 'Start Date & Time')}
+                      </span>
+                      <input
+                        type="datetime-local"
+                        value={schedDateTime}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setSchedDateTime(nextVal);
+                          const startMs = new Date(nextVal).getTime();
+                          const endMs = new Date(schedEndDateTime).getTime();
+                          if (Number.isFinite(startMs) && (!Number.isFinite(endMs) || endMs <= startMs)) {
+                            setSchedEndDateTime(toDateTimeLocalValue(startMs + 60 * 60 * 1000));
+                          }
+                        }}
+                        required
+                        className="w-full h-10 px-3 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-xs sm:text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7] focus:bg-white dark:focus:bg-zinc-900"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                        {tr(lang, 'Perkiraan Jam Selesai', 'Estimated End Time')}
+                      </span>
+                      <input
+                        type="datetime-local"
+                        value={schedEndDateTime}
+                        onChange={(e) => setSchedEndDateTime(e.target.value)}
+                        className="w-full h-10 px-3 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-xs sm:text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7] focus:bg-white dark:focus:bg-zinc-900"
+                      />
+                    </label>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed -mt-1">
+                    {tr(
+                      lang,
+                      'Jam selesai hanya estimasi jadwal (bukan batas langsung) — rapat baru otomatis dimatikan 60 menit setelah jam selesai jika lupa ditutup.',
+                      'End time is a schedule estimate (not a hard cutoff) — the room stays open and only auto-closes 60 minutes past it if left open.',
+                    )}
+                  </p>
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-700">Nama Ruangan (Tanpa Spasi)</span>
-                      <button
-                        type="button"
-                        onClick={() => setSchedRoom(`rapat-${Math.floor(1000 + Math.random() * 9000)}`)}
-                        className="text-[11px] font-medium text-[#6D5CE7] hover:text-[#5B46E5] cursor-pointer"
-                      >
-                        Acak nama
-                      </button>
+                      <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                        {tr(lang, 'Nomor / Kode Ruangan', 'Room Number / Code')}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                        {tr(lang, 'Tanpa spasi', 'No spaces')}
+                      </span>
                     </div>
-                    <input
-                      type="text"
-                      value={schedRoom}
-                      onChange={(e) => setSchedRoom(normalizeRoomInput(e.target.value))}
-                      placeholder="contoh: rapat-mingguan"
-                      maxLength={48}
-                      minLength={3}
-                      autoComplete="off"
-                      spellCheck={false}
-                      required
-                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#6D5CE7] focus:bg-white"
-                    />
+                    {renderRoomPrefixInput(schedRoomSuffix, setSchedRoomSuffix, {
+                      onRandom: () => setSchedRoomSuffix(generateRoomSuffix()),
+                      randomLabel: tr(lang, 'Acak', 'Shuffle'),
+                      focusColorClass: 'focus-within:border-[#6D5CE7]',
+                      required: true,
+                    })}
                   </div>
 
                   <label className="block space-y-1">
-                    <span className="text-xs font-medium text-slate-700">
-                      Password Ruangan (opsional, mencegah tabrakan)
+                    <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
+                      {tr(lang, 'Password Ruangan (opsional, mencegah tabrakan)', 'Room Password (optional, prevents intrusion)')}
                     </span>
                     <input
                       type="text"
                       value={schedPassword}
                       onChange={(e) => setSchedPassword(e.target.value)}
-                      placeholder="Contoh: tim2026"
+                      placeholder={tr(lang, 'Contoh: team2026', 'e.g., team2026')}
                       maxLength={64}
                       autoComplete="off"
-                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#6D5CE7] focus:bg-white"
+                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#6D5CE7] focus:bg-white dark:focus:bg-zinc-900"
                     />
                   </label>
 
                   {schedNotice && (
-                    <div className="p-3 rounded-lg bg-teal-50 border border-teal-200 text-xs text-slate-800 space-y-2">
+                    <div className="p-3 rounded-lg bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800/70 text-xs text-slate-800 dark:text-teal-200 space-y-2">
                       <p>{schedNotice}</p>
                       {lastCreatedSchedule && (
                         <button
@@ -1214,8 +1603,8 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                           )}
                           <span>
                             {copiedId === lastCreatedSchedule.id
-                              ? 'Undangan Disalin!'
-                              : 'Salin & Bagikan Undangan'}
+                              ? tr(lang, 'Undangan Disalin!', 'Invite Copied!')
+                              : tr(lang, 'Salin & Bagikan Undangan', 'Copy & Share Invite')}
                           </span>
                         </button>
                       )}
@@ -1228,55 +1617,266 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                     className="w-full h-10 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
                     <Calendar className="w-4 h-4" />
-                    <span>{schedBusy ? 'Menyimpan...' : 'Simpan Jadwal Rapat'}</span>
+                    <span>
+                      {schedBusy
+                        ? tr(lang, 'Menyimpan...', 'Saving...')
+                        : tr(lang, 'Simpan Jadwal Rapat', 'Save Meeting Schedule')}
+                    </span>
                   </button>
                 </form>
+              )}
+
+              {activeModal === 'recordings' && (
+                <div className="space-y-3.5">
+                  <div className="rounded-xl bg-violet-50/90 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800/70 p-3.5 space-y-2">
+                    <div className="flex items-start gap-2.5 text-xs text-slate-800 dark:text-zinc-200">
+                      <Clock className="w-4 h-4 text-[#6D5CE7] dark:text-[#A78BFA] shrink-0 mt-0.5" />
+                      <div className="space-y-1 leading-relaxed">
+                        <p className="font-semibold text-slate-900 dark:text-slate-100">
+                          {tr(
+                            lang,
+                            'Penyimpanan Sementara 24 Jam (Auto-Cut Maksimal 30 Menit)',
+                            '24-Hour Temporary Storage (Auto-Cut at 30 Minutes)',
+                          )}
+                        </p>
+                        <p className="text-[11px] text-slate-600 dark:text-zinc-300">
+                          {user?.email
+                            ? tr(
+                                lang,
+                                `Pemberitahuan dari ${getActiveBrandName()} untuk ${user.email}: rekaman rapat tetap disimpan selama 24 jam meski Anda langsung keluar rapat atau rekaman berhenti otomatis di menit ke-30. Mohon segera unduh sebelum kedaluwarsa.`,
+                                `Notice from ${getActiveBrandName()} for ${user.email}: meeting recordings are kept for 24 hours even if you leave immediately or recording stops automatically at 30 minutes. Please download before expiry.`,
+                              )
+                            : tr(
+                                lang,
+                                'Rekaman disimpan di browser perangkat ini selama maksimal 24 jam (batas rekam otomatis 30 menit). Segera unduh file sebelum masa berlaku habis.',
+                                'Recordings are saved in this browser for up to 24 hours (30-minute auto-cutoff). Download your file before it expires.',
+                              )}
+                        </p>
+                      </div>
+                    </div>
+                    {user?.email && recordings.length > 0 && (
+                      <div className="flex justify-end">
+                        <a
+                          href={`mailto:${encodeURIComponent(user.email)}?subject=${encodeURIComponent(
+                            tr(
+                              lang,
+                              `Pengingat ${getActiveBrandName()}: Rekaman Rapat (${recordings.length} file) Berlaku 24 Jam`,
+                              `${getActiveBrandName()} Reminder: Meeting Recordings (${recordings.length} files) Valid 24h`,
+                            ),
+                          )}&body=${encodeURIComponent(
+                            lang === 'en'
+                              ? `Hi ${user.displayName || user.email},\n\nYour meeting recordings on ${getActiveBrandName()} are saved for up to 24 hours:\n\n${recordings
+                                  .map(
+                                    (r) =>
+                                      `- ${r.filename} (${formatDuration(r.durationSec)} · ${formatRemainingRetention(r.expiresAt, nowMs, lang)})`,
+                                  )
+                                  .join('\n')}\n\nPlease open ${window.location.origin} under Account -> Recordings & Downloads to save them before expiry.`
+                              : `Halo ${user.displayName || user.email},\n\nRekaman rapat Anda di ${getActiveBrandName()} masih tersimpan selama maksimal 24 jam sejak selesai direkam:\n\n${recordings
+                                  .map(
+                                    (r) =>
+                                      `- ${r.filename} (${formatDuration(r.durationSec)} · ${formatRemainingRetention(r.expiresAt, nowMs, lang)})`,
+                                  )
+                                  .join('\n')}\n\nMohon buka ${window.location.origin} pada menu Akun -> Hasil Rekaman dan segera unduh sebelum kedaluwarsa.`,
+                          )}`}
+                          className="h-7 px-2.5 rounded-md bg-white dark:bg-zinc-900 hover:bg-violet-100 dark:hover:bg-zinc-800 border border-violet-200 dark:border-violet-800 text-[11px] font-medium text-[#6D5CE7] dark:text-[#A78BFA] inline-flex items-center gap-1.5 transition-colors"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>{tr(lang, 'Buat Pengingat Email (Draft)', 'Create Email Reminder (Draft)')}</span>
+                        </a>
+                      </div>
+                    )}
+                  </div>
+
+                  {recordings.length === 0 ? (
+                    <div className="py-10 text-center space-y-1.5 rounded-xl bg-slate-50 dark:bg-zinc-950/60 border border-slate-200 dark:border-zinc-800">
+                      <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        {tr(lang, 'Belum ada hasil rekaman tersimpan', 'No saved recordings yet')}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-zinc-400 max-w-xs mx-auto leading-relaxed">
+                        {tr(
+                          lang,
+                          'Saat Anda menekan Record di dalam rapat, hasilnya otomatis tersimpan di sini selama 24 jam meski Anda keluar tanpa menekan Stop.',
+                          'When you press Record in a meeting, recordings are saved here for 24 hours even if you leave without pressing Stop.',
+                        )}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3 max-h-[55dvh] overflow-y-auto pr-1">
+                      {recordings.map((clip) => {
+                        const isMp4 =
+                          clip.mimeType.toLowerCase().includes('mp4') ||
+                          clip.filename.toLowerCase().endsWith('.mp4');
+                        const hasWatermarkedVariant = Boolean(clip.watermarkedUrl);
+                        const includeLogo = hasWatermarkedVariant
+                          ? (logoCheckedById[clip.id] ?? true)
+                          : false;
+                        const activeUrl =
+                          includeLogo && clip.watermarkedUrl ? clip.watermarkedUrl : clip.url;
+                        const activeSizeBytes =
+                          includeLogo && clip.watermarkedSizeBytes
+                            ? clip.watermarkedSizeBytes
+                            : clip.sizeBytes;
+                        const brandSlug = isZiiYouBrandActive() ? 'ziiyou' : 'rapatonline';
+                        const downloadFilename = includeLogo
+                          ? clip.filename.replace(/(\.[^.]+)$/, `-${brandSlug}$1`)
+                          : clip.filename;
+
+                        return (
+                          <div
+                            key={clip.id}
+                            className="rounded-xl bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 overflow-hidden"
+                          >
+                            <video
+                              key={`${clip.id}-${includeLogo ? 'logo' : 'clean'}`}
+                              src={activeUrl}
+                              controls
+                              playsInline
+                              preload="metadata"
+                              className="w-full aspect-video bg-slate-900"
+                            />
+                            <div className="p-3 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+                                <div className="flex items-center gap-2">
+                                  {clip.roomCode && (
+                                    <span className="font-mono font-semibold text-slate-700 dark:text-zinc-200">
+                                      {clip.roomCode}
+                                    </span>
+                                  )}
+                                  <span className="font-mono tabular-nums">{formatDuration(clip.durationSec)}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="tabular-nums">{formatBytes(activeSizeBytes)}</span>
+                                </div>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 text-[10px] font-semibold tabular-nums">
+                                  <Clock className="w-3 h-3" />
+                                  <span>{formatRemainingRetention(clip.expiresAt, nowMs, lang)}</span>
+                                </span>
+                              </div>
+
+                              {clip.autoStopped && (
+                                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                                  {tr(
+                                    lang,
+                                    'Dihentikan otomatis karena mencapai batas maksimal rekam 30 menit.',
+                                    'Automatically stopped after reaching the 30-minute recording limit.',
+                                  )}
+                                </p>
+                              )}
+
+                              {hasWatermarkedVariant && (
+                                <label className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 hover:border-violet-300 text-[11px] text-slate-700 dark:text-zinc-200 cursor-pointer select-none transition-colors">
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={includeLogo}
+                                      onChange={(e) =>
+                                        setLogoCheckedById((prev) => ({
+                                          ...prev,
+                                          [clip.id]: e.target.checked,
+                                        }))
+                                      }
+                                      className="w-3.5 h-3.5 rounded accent-[#6D5CE7] cursor-pointer shrink-0"
+                                    />
+                                    <span className="truncate font-medium">
+                                      {tr(lang, 'Sertakan watermark', 'Include watermark')} {getActiveBrandName()}
+                                    </span>
+                                  </span>
+                                  <span className="text-[10px] text-slate-400 shrink-0">
+                                    {tr(lang, 'Pojok kanan atas', 'Top-right corner')}
+                                  </span>
+                                </label>
+                              )}
+
+                              <div className="flex items-center gap-2">
+                                <a
+                                  href={activeUrl}
+                                  download={downloadFilename}
+                                  className="flex-1 h-8 px-3 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>{isMp4 ? tr(lang, 'Unduh MP4', 'Download MP4') : tr(lang, 'Unduh WebM', 'Download WebM')}</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteRecording(clip.id)}
+                                  aria-label={tr(lang, 'Hapus rekaman', 'Delete recording')}
+                                  className="h-8 w-8 rounded-lg bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/60 border border-slate-200 dark:border-zinc-700 text-slate-500 hover:text-red-600 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               )}
 
               {activeModal === 'login' && (
                 <div className="space-y-4">
                   {authError && (
-                    <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-start gap-2">
+                    <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
                       <span>{authError}</span>
                     </div>
                   )}
 
                   {user ? (
-                    <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-4">
+                    <div className="rounded-xl bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 p-4 space-y-4">
                       <div className="flex items-center gap-3">
-                        <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#6D5CE7]/15 to-[#2BB8B3]/20 border border-[#6D5CE7]/30 flex items-center justify-center text-sm font-bold text-[#5B46E5] shrink-0">
-                          {getInitials(user.displayName || 'G')}
-                        </div>
+                        {user.photoURL && !avatarFailed ? (
+                          <img
+                            src={user.photoURL}
+                            alt={user.displayName || tr(lang, 'Foto profil', 'Profile photo')}
+                            referrerPolicy="no-referrer"
+                            onError={() => setAvatarFailed(true)}
+                            className="w-11 h-11 rounded-full object-cover border border-slate-200 dark:border-zinc-700 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-11 h-11 rounded-full bg-gradient-to-br from-[#6D5CE7]/15 to-[#2BB8B3]/20 border border-[#6D5CE7]/30 flex items-center justify-center text-sm font-bold text-[#5B46E5] dark:text-[#A78BFA] shrink-0">
+                            {getInitials(user.displayName || user.email || 'G')}
+                          </div>
+                        )}
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-slate-900 truncate">
-                            {user.displayName || 'Pengguna Google'}
+                          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {user.displayName || tr(lang, 'Pengguna Google', 'Google User')}
                           </p>
-                          <p className="text-xs text-slate-500 truncate">{user.email}</p>
+                          <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">{user.email}</p>
                         </div>
                       </div>
 
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        Jadwal dan catatan rapat Anda tersimpan otomatis ke akun Google ini.
+                      <p className="text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
+                        {tr(
+                          lang,
+                          'Jadwal dan catatan rapat Anda tersimpan otomatis ke akun Google ini.',
+                          'Your meeting schedules and notes are automatically saved to this Google account.',
+                        )}
                       </p>
 
                       <button
                         type="button"
                         onClick={onSignOut}
                         disabled={authBusy}
-                        className="w-full h-10 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                        className="w-full h-10 rounded-lg bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                       >
-                        <LogOut className="w-4 h-4 text-slate-500" />
-                        <span>{authBusy ? 'Memproses...' : 'Keluar & Gunakan Mode Tamu'}</span>
+                        <LogOut className="w-4 h-4 text-slate-500 dark:text-zinc-400" />
+                        <span>{authBusy ? tr(lang, 'Memproses...', 'Processing...') : tr(lang, 'Keluar Akun', 'Sign Out')}</span>
                       </button>
                     </div>
                   ) : (
                     <div className="space-y-4">
-                      <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3">
+                      <div className="rounded-xl bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 p-4 space-y-3">
                         <div>
-                          <h3 className="text-xs font-semibold text-slate-900">Masuk dengan Google</h3>
-                          <p className="text-[11px] text-slate-600 mt-0.5">
-                            Simpan jadwal rapat, catatan rapat, dan sinkronisasi antar perangkat.
+                          <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {tr(lang, 'Login dengan Google', 'Sign in with Google')}
+                          </h3>
+                          <p className="text-[11px] text-slate-600 dark:text-zinc-400 mt-0.5">
+                            {tr(
+                              lang,
+                              'Simpan jadwal rapat, catatan rapat, dan sinkronisasi antar perangkat.',
+                              'Save meeting schedules, notes, and sync across devices.',
+                            )}
                           </p>
                         </div>
                         <button
@@ -1286,24 +1886,34 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                           className="w-full h-10 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                         >
                           <LogIn className="w-4 h-4" />
-                          <span>{authBusy ? 'Menghubungkan...' : 'Masuk dengan Google'}</span>
+                          <span>
+                            {authBusy
+                              ? tr(lang, 'Menghubungkan...', 'Connecting...')
+                              : tr(lang, 'Login dengan Google', 'Sign in with Google')}
+                          </span>
                         </button>
                       </div>
 
-                      <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3">
+                      <div className="rounded-xl bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 p-4 space-y-3">
                         <div>
-                          <h3 className="text-xs font-semibold text-slate-900">Masuk sebagai Tamu (Guest)</h3>
-                          <p className="text-[11px] text-slate-600 mt-0.5">
-                            Langsung ikut atau buat rapat tanpa login akun.
+                          <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {tr(lang, 'Atur Nama Tampilan', 'Set Display Name')}
+                          </h3>
+                          <p className="text-[11px] text-slate-600 dark:text-zinc-400 mt-0.5">
+                            {tr(
+                              lang,
+                              'Langsung ikut atau buat rapat tanpa login akun.',
+                              'Join or create meetings right away without signing in.',
+                            )}
                           </p>
                         </div>
                         <input
                           type="text"
                           value={name}
                           onChange={(e) => onNameChange(e.target.value)}
-                          placeholder="Nama Tamu Anda"
+                          placeholder={tr(lang, 'Nama Anda', 'Your Name')}
                           maxLength={40}
-                          className="w-full h-10 px-3.5 rounded-lg bg-white border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#10B981]"
+                          className="w-full h-10 px-3.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#10B981]"
                         />
                         <button
                           type="button"
@@ -1311,11 +1921,54 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                           className="w-full h-10 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                         >
                           <UserRound className="w-4 h-4" />
-                          <span>Gunakan Mode Tamu</span>
+                          <span>{tr(lang, 'Simpan Nama & Lanjut', 'Save Name & Continue')}</span>
                         </button>
                       </div>
                     </div>
                   )}
+
+                  {/* Download & Hasil Rekaman inside Account modal (Mobile & PC) */}
+                  <div className="rounded-xl bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-800/60 p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <div className="w-9 h-9 rounded-lg bg-white dark:bg-zinc-900 border border-violet-200 dark:border-violet-800 flex items-center justify-center text-[#6D5CE7] dark:text-[#A78BFA] shrink-0">
+                          <Film className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {tr(lang, 'Hasil Rekaman & Unduh', 'Recordings & Downloads')}
+                          </h3>
+                          <p className="text-[11px] text-slate-600 dark:text-zinc-300 mt-0.5 leading-relaxed">
+                            {tr(
+                              lang,
+                              'Rekaman rapat tersimpan sementara selama 24 jam agar dapat diputar & diunduh kapan saja.',
+                              'Meeting recordings are temporarily stored for 24 hours to play & download anytime.',
+                            )}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="px-2 py-0.5 rounded-full bg-[#6D5CE7]/15 text-[#6D5CE7] dark:text-[#A78BFA] text-[11px] font-bold tabular-nums shrink-0">
+                        {recordings.length} {tr(lang, 'file', recordings.length === 1 ? 'file' : 'files')}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openModal('recordings')}
+                      className="w-full h-10 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>
+                        {recordings.length > 0
+                          ? tr(
+                              lang,
+                              `Buka & Unduh Rekaman (${recordings.length})`,
+                              `Open & Download Recordings (${recordings.length})`,
+                            )
+                          : tr(lang, 'Lihat Daftar Rekaman', 'View Recordings List')}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1326,6 +1979,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
       <AdminModal
         open={adminModalOpen}
         onClose={() => setAdminModalOpen(false)}
+        lang={lang}
         onSpectateRoom={(code, passcode) => {
           setAdminModalOpen(false);
           onSpectateRoom(code, passcode);
@@ -1335,11 +1989,17 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
           setAdminModalOpen(false);
           onPreviewTransition?.(mode, draftConfig);
         }}
+        onAnnouncementSaved={onAnnouncementSaved}
+        onPreviewAnnouncement={(draftConfig) => {
+          setAdminModalOpen(false);
+          onPreviewAnnouncement?.(draftConfig);
+        }}
       />
 
       <BackgroundModal
         open={bgModalOpen}
         onClose={() => setBgModalOpen(false)}
+        lang={lang}
         bgMode={bgMode}
         blurAmount={blurAmount}
         bgImageUrl={bgImageUrl}

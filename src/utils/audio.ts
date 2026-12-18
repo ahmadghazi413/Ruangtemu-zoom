@@ -16,9 +16,12 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function generateRoomSuffix(): string {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
 export function generateRoomCode(): string {
-  const num = Math.floor(1000 + Math.random() * 9000);
-  return `ruang-${num}`;
+  return `ziiyou-${generateRoomSuffix()}`;
 }
 
 export function getInitials(name: string): string {

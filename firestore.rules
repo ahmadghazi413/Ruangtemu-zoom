@@ -53,7 +53,7 @@ service cloud.firestore {
 
     function isValidMeetingRecord(data) {
       return data.keys().hasAll(['ownerId', 'roomCode', 'title', 'status', 'participantCount', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'roomCode', 'title', 'status', 'participantCount', 'scheduledAt', 'hasPassword', 'passcode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'roomCode', 'title', 'status', 'participantCount', 'scheduledAt', 'scheduledEndAt', 'hasPassword', 'passcode', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && data.roomCode is string
@@ -69,6 +69,7 @@ service cloud.firestore {
         && data.participantCount >= 1
         && data.participantCount <= 100
         && (!('scheduledAt' in data) || (data.scheduledAt is int && data.scheduledAt >= 0))
+        && (!('scheduledEndAt' in data) || (data.scheduledEndAt is int && data.scheduledEndAt >= 0))
         && (!('hasPassword' in data) || data.hasPassword is bool)
         && (!('passcode' in data) || (data.passcode is string && data.passcode.size() <= 64))
         && data.createdAt is timestamp
@@ -112,10 +113,79 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // Users collection: strict owner-only access
+    function isValidSiteAnnouncement(data) {
+      return data.keys().hasAll([
+          'enabled',
+          'showTransitionLogo',
+          'transitionBadgeText',
+          'title',
+          'message',
+          'displayMode',
+          'targetSite',
+          'buttonUrl',
+          'buttonText',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'enabled',
+          'showTransitionLogo',
+          'transitionBadgeText',
+          'title',
+          'message',
+          'displayMode',
+          'targetSite',
+          'buttonUrl',
+          'buttonText',
+          'updatedAt'
+        ])
+        && data.enabled is bool
+        && data.showTransitionLogo is bool
+        && data.transitionBadgeText is string
+        && data.transitionBadgeText.size() <= 60
+        && data.title is string
+        && data.title.size() <= 120
+        && data.message is string
+        && data.message.size() <= 2000
+        && data.displayMode is string
+        && data.displayMode in ['popup', 'fullscreen']
+        && data.targetSite is string
+        && data.targetSite in ['both', 'rapatonline', 'ziiyou']
+        && data.buttonUrl is string
+        && data.buttonUrl.size() <= 500
+        && data.buttonText is string
+        && data.buttonText.size() <= 60
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTurnServerConfig(data) {
+      return data.keys().hasAll(['url', 'username', 'credential', 'updatedAt'])
+        && data.keys().hasOnly(['url', 'username', 'credential', 'updatedAt'])
+        && data.url is string
+        && data.url.size() <= 500
+        && data.username is string
+        && data.username.size() <= 160
+        && data.credential is string
+        && data.credential.size() <= 160
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSfuServerConfig(data) {
+      return data.keys().hasAll(['enabled', 'url', 'apiKey', 'apiSecret', 'updatedAt'])
+        && data.keys().hasOnly(['enabled', 'url', 'apiKey', 'apiSecret', 'updatedAt'])
+        && data.enabled is bool
+        && data.url is string
+        && data.url.size() <= 300
+        && data.apiKey is string
+        && data.apiKey.size() <= 160
+        && data.apiSecret is string
+        && data.apiSecret.size() <= 256
+        && data.updatedAt is timestamp;
+    }
+
+    // Users collection: owner access + Admin read/list for analytics
     match /users/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId);
-      allow list: if false;
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
@@ -152,7 +222,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (incoming().status == existing().status
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'participantCount', 'scheduledAt', 'hasPassword', 'passcode', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'participantCount', 'scheduledAt', 'scheduledEndAt', 'hasPassword', 'passcode', 'updatedAt']))
           || (existing().status == 'scheduled'
             && incoming().status == 'active'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'participantCount', 'hasPassword', 'passcode', 'updatedAt']))
@@ -198,20 +268,74 @@ service cloud.firestore {
       }
     }
 
-    // Public non-PII app configuration (domain transition notice), writable only by Admin
+    // Public non-PII app configuration (domain transition notice & site announcement), writable only by Admin
     match /appSettings/{settingId} {
-      allow get: if isValidId(settingId) && settingId == 'domainTransition';
+      allow get: if isValidId(settingId) && settingId in ['domainTransition', 'siteAnnouncement'];
       allow list: if false;
       allow create: if isValidId(settingId)
-        && settingId == 'domainTransition'
         && isAdmin()
-        && isValidDomainTransition(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          (settingId == 'domainTransition' && isValidDomainTransition(incoming()))
+          || (settingId == 'siteAnnouncement' && isValidSiteAnnouncement(incoming()))
+        );
+      allow update: if isValidId(settingId)
+        && isAdmin()
+        && incoming().updatedAt == request.time
+        && (
+          (settingId == 'domainTransition'
+            && isValidDomainTransition(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'oldBrandName', 'newBrandName', 'newDomain', 'startedAt', 'durationDays', 'updatedAt']))
+          || (settingId == 'siteAnnouncement'
+            && isValidSiteAnnouncement(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled',
+              'showTransitionLogo',
+              'transitionBadgeText',
+              'title',
+              'message',
+              'displayMode',
+              'targetSite',
+              'buttonUrl',
+              'buttonText',
+              'updatedAt'
+            ]))
+        );
+      allow delete: if false;
+    }
+
+    // WebRTC TURN relay configuration, readable by meeting participants and writable only by Admin
+    match /turnSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'default';
+      allow list: if false;
+      allow create: if isValidId(settingId)
+        && settingId == 'default'
+        && isAdmin()
+        && isValidTurnServerConfig(incoming())
         && incoming().updatedAt == request.time;
       allow update: if isValidId(settingId)
-        && settingId == 'domainTransition'
+        && settingId == 'default'
         && isAdmin()
-        && isValidDomainTransition(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'oldBrandName', 'newBrandName', 'newDomain', 'startedAt', 'durationDays', 'updatedAt'])
+        && isValidTurnServerConfig(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['url', 'username', 'credential', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // LiveKit SFU secret configuration: strictly Admin-only read/write
+    match /sfuSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'default' && isAdmin();
+      allow list: if false;
+      allow create: if isValidId(settingId)
+        && settingId == 'default'
+        && isAdmin()
+        && isValidSfuServerConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId)
+        && settingId == 'default'
+        && isAdmin()
+        && isValidSfuServerConfig(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'url', 'apiKey', 'apiSecret', 'updatedAt'])
         && incoming().updatedAt == request.time;
       allow delete: if false;
     }

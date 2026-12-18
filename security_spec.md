@@ -21,3 +21,4 @@
 10. Updating a `MeetingRecord` after `status == 'ended'` -> denied by terminal state lock.
 11. Unscoped `list` query on `/meetings` without `where('ownerId', '==', uid)` -> denied by `resource.data.ownerId == request.auth.uid`.
 12. Creating a note under `/meetings/{otherUserMeeting}/notes/n1` -> denied by parent `get()` Master Gate.
+13. Non-admin user creating/updating `/turnSettings/default` or listing `/turnSettings` -> denied by `isAdmin()` and `allow list: if false`.

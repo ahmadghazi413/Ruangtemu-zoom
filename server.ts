@@ -7,10 +7,237 @@ import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI } from '@google/genai';
 
+import fs from 'fs';
+import { AccessToken } from 'livekit-server-sdk';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+
+export interface ServerTurnConfig {
+  url: string;
+  username: string;
+  credential: string;
+}
+
+const TURN_CONFIG_FILE = path.join(process.cwd(), 'turn-config.json');
+
+function loadStoredTurnConfig(): ServerTurnConfig | null {
+  try {
+    if (fs.existsSync(TURN_CONFIG_FILE)) {
+      const data = fs.readFileSync(TURN_CONFIG_FILE, 'utf-8');
+      const parsed = JSON.parse(data) as ServerTurnConfig;
+      if (parsed && typeof parsed.url === 'string' && parsed.url.trim()) {
+        return {
+          url: parsed.url.trim(),
+          username: String(parsed.username || '').trim(),
+          credential: String(parsed.credential || '').trim(),
+        };
+      }
+    }
+  } catch {
+    // ignore corrupted config
+  }
+  return null;
+}
+
+function saveStoredTurnConfig(cfg: ServerTurnConfig | null): void {
+  try {
+    if (cfg && cfg.url) {
+      fs.writeFileSync(TURN_CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
+    } else if (fs.existsSync(TURN_CONFIG_FILE)) {
+      fs.unlinkSync(TURN_CONFIG_FILE);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+let activeTurnConfig: ServerTurnConfig | null = loadStoredTurnConfig();
+
+export interface ServerSfuConfig {
+  enabled: boolean;
+  url: string;
+  apiKey: string;
+  apiSecret: string;
+}
+
+export interface PublicSfuStatus {
+  enabled: boolean;
+  configured: boolean;
+  url: string;
+  source: 'env' | 'admin' | 'none';
+}
+
+const ADMIN_EMAIL = 'ahmadghazi413@gmail.com';
+const SFU_CONFIG_FILE = path.join(process.cwd(), 'sfu-config.json');
+
+function loadFirebaseWebApiKey(): string {
+  try {
+    const cfgPath = path.join(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { apiKey?: unknown };
+      if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
+        return parsed.apiKey.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
+
+function isValidLiveKitUrl(raw: string): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === 'wss:' || parsed.protocol === 'ws:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function loadStoredSfuConfig(): ServerSfuConfig | null {
+  try {
+    if (fs.existsSync(SFU_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SFU_CONFIG_FILE, 'utf-8')) as Partial<ServerSfuConfig>;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          enabled: Boolean(parsed.enabled),
+          url: typeof parsed.url === 'string' ? parsed.url.trim().slice(0, 300) : '',
+          apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey.trim().slice(0, 160) : '',
+          apiSecret: typeof parsed.apiSecret === 'string' ? parsed.apiSecret.trim().slice(0, 256) : '',
+        };
+      }
+    }
+  } catch {
+    // ignore corrupted config
+  }
+  return null;
+}
+
+function saveStoredSfuConfig(cfg: ServerSfuConfig | null): void {
+  try {
+    if (cfg) {
+      fs.writeFileSync(SFU_CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
+    } else if (fs.existsSync(SFU_CONFIG_FILE)) {
+      fs.unlinkSync(SFU_CONFIG_FILE);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+let adminSfuConfig: ServerSfuConfig | null = loadStoredSfuConfig();
+
+function getEffectiveLiveKitConfig(): {
+  enabled: boolean;
+  configured: boolean;
+  url: string;
+  apiKey: string;
+  apiSecret: string;
+  source: 'env' | 'admin' | 'none';
+} {
+  if (adminSfuConfig) {
+    const configured = Boolean(
+      isValidLiveKitUrl(adminSfuConfig.url) && adminSfuConfig.apiKey && adminSfuConfig.apiSecret,
+    );
+    if (configured) {
+      return {
+        enabled: Boolean(adminSfuConfig.enabled),
+        configured: true,
+        url: adminSfuConfig.url,
+        apiKey: adminSfuConfig.apiKey,
+        apiSecret: adminSfuConfig.apiSecret,
+        source: 'admin',
+      };
+    }
+    if (!adminSfuConfig.enabled) {
+      return {
+        enabled: false,
+        configured: false,
+        url: '',
+        apiKey: '',
+        apiSecret: '',
+        source: 'admin',
+      };
+    }
+  }
+
+  const envUrl = (process.env.LIVEKIT_URL || '').trim().slice(0, 300);
+  const envKey = (process.env.LIVEKIT_API_KEY || '').trim().slice(0, 160);
+  const envSecret = (process.env.LIVEKIT_API_SECRET || '').trim().slice(0, 256);
+  if (isValidLiveKitUrl(envUrl) && envKey && envSecret) {
+    return {
+      enabled: true,
+      configured: true,
+      url: envUrl,
+      apiKey: envKey,
+      apiSecret: envSecret,
+      source: 'env',
+    };
+  }
+
+  return {
+    enabled: false,
+    configured: false,
+    url: '',
+    apiKey: '',
+    apiSecret: '',
+    source: 'none',
+  };
+}
+
+function getPublicSfuStatus(): PublicSfuStatus {
+  const effective = getEffectiveLiveKitConfig();
+  return {
+    enabled: effective.enabled && effective.configured,
+    configured: effective.configured,
+    url: effective.enabled && effective.configured ? effective.url : '',
+    source: effective.source,
+  };
+}
+
+async function verifyAdminBearerToken(
+  req: express.Request,
+): Promise<{ ok: true; email: string } | { ok: false; status: number; error: string }> {
+  const authHeader = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  const idToken = match ? match[1].trim() : '';
+  if (!idToken) {
+    return { ok: false, status: 401, error: 'Autentikasi Admin diperlukan.' };
+  }
+  if (!FIREBASE_WEB_API_KEY) {
+    return { ok: false, status: 500, error: 'Konfigurasi Firebase Web API key server tidak ditemukan.' };
+  }
+
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      },
+    );
+    if (!resp.ok) {
+      return { ok: false, status: 401, error: 'Token sesi Google tidak valid atau kedaluwarsa.' };
+    }
+    const payload = (await resp.json()) as {
+      users?: Array<{ email?: string; emailVerified?: boolean }>;
+    };
+    const user = payload.users?.[0];
+    if (!user?.email || !user.emailVerified || user.email.toLowerCase() !== ADMIN_EMAIL) {
+      return { ok: false, status: 403, error: 'Hanya akun Admin resmi yang diizinkan mengakses pengaturan ini.' };
+    }
+    return { ok: true, email: user.email };
+  } catch {
+    return { ok: false, status: 502, error: 'Gagal memverifikasi sesi Admin dengan Firebase Auth.' };
+  }
+}
 
 // Dedicated Gemini TTS client using v1beta (required for speechMetadata & speechConfig)
 const ttsAi = new GoogleGenAI({
@@ -68,7 +295,7 @@ interface SharedDocumentMeta {
   senderId: string;
   senderName: string;
   title: string;
-  fileType: 'pdf' | 'docx' | 'pptx';
+  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx';
   totalPages: number;
   currentPage: number;
   aspectRatio: number;
@@ -280,13 +507,13 @@ function broadcastToRoom(room: RoomState, payload: unknown, excludeId?: string):
 }
 
 function sanitizeRoomId(raw: unknown): string {
-  if (typeof raw !== 'string') return 'ruang-utama';
+  if (typeof raw !== 'string') return 'ziiyou-utama';
   const cleaned = raw
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9-_]/g, '')
     .slice(0, 48);
-  return cleaned || 'ruang-utama';
+  return cleaned || 'ziiyou-utama';
 }
 
 async function startServer(): Promise<void> {
@@ -320,8 +547,8 @@ async function startServer(): Promise<void> {
     }
 
     const fileType = body.fileType;
-    if (fileType !== 'pdf' && fileType !== 'docx' && fileType !== 'pptx') {
-      res.status(400).json({ error: 'Tipe dokumen harus pdf, docx, atau pptx.' });
+    if (fileType !== 'pdf' && fileType !== 'docx' && fileType !== 'pptx' && fileType !== 'xlsx') {
+      res.status(400).json({ error: 'Tipe dokumen harus pdf, docx, pptx, atau xlsx.' });
       return;
     }
 
@@ -444,6 +671,7 @@ async function startServer(): Promise<void> {
     }
 
     const currentTotalMbps = Math.max(0.04, Number((currentBandwidthOutMbps + currentBandwidthInMbps).toFixed(2)));
+    const sfuStatus = getPublicSfuStatus();
 
     res.json({
       ok: true,
@@ -457,10 +685,254 @@ async function startServer(): Promise<void> {
         totalBytesSentMB: Number((totalBytesSent / (1024 * 1024)).toFixed(2)),
         maxCapacityGbps: 1.0,
         maxCapacityMbps: 1000,
-        architecture: 'P2P WebRTC Mesh (Video/Audio direct peer-to-peer, signaling via WebSocket)',
+        architecture: sfuStatus.enabled
+          ? 'LiveKit SFU Hybrid (Video/Audio via LiveKit SFU, Kontrol & Materi via WebSocket)'
+          : 'P2P WebRTC Mesh (Video/Audio direct peer-to-peer, signaling via WebSocket)',
         loadStatus: currentTotalMbps < 200 ? 'Sangat Optimal (Beban Ringan)' : currentTotalMbps < 700 ? 'Normal' : 'Tinggi',
       },
     });
+  });
+
+  app.get('/api/turn-config', (_req, res) => {
+    res.json({ ok: true, turnConfig: activeTurnConfig });
+  });
+
+  app.post('/api/admin/turn-config', (req, res) => {
+    try {
+      const body = req.body as { url?: string; username?: string; credential?: string } | undefined;
+      const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+      if (rawUrl) {
+        activeTurnConfig = {
+          url: rawUrl,
+          username: typeof body?.username === 'string' ? body.username.trim() : '',
+          credential: typeof body?.credential === 'string' ? body.credential.trim() : '',
+        };
+        saveStoredTurnConfig(activeTurnConfig);
+      } else {
+        activeTurnConfig = null;
+        saveStoredTurnConfig(null);
+      }
+
+      // Broadcast new TURN configuration to all active rooms so connected clients can renegotiate/reconnect
+      for (const room of rooms.values()) {
+        broadcastToRoom(room, {
+          type: 'rtc:turn-config',
+          turnConfig: activeTurnConfig,
+        });
+      }
+
+      res.json({ ok: true, turnConfig: activeTurnConfig });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi TURN' });
+    }
+  });
+
+  app.get('/api/livekit/status', (_req, res) => {
+    res.json({ ok: true, ...getPublicSfuStatus() });
+  });
+
+  app.get('/api/admin/livekit-config', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+    const effective = getEffectiveLiveKitConfig();
+    res.json({
+      ok: true,
+      enabled: effective.enabled,
+      configured: effective.configured,
+      url: effective.url,
+      apiKey: effective.apiKey,
+      hasApiSecret: Boolean(effective.apiSecret),
+      source: effective.source,
+    });
+  });
+
+  app.post('/api/admin/livekit-config', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+
+    try {
+      const body = req.body as {
+        enabled?: unknown;
+        url?: unknown;
+        apiKey?: unknown;
+        apiSecret?: unknown;
+        resetToEnv?: unknown;
+      } | undefined;
+
+      if (body?.resetToEnv === true) {
+        adminSfuConfig = null;
+        saveStoredSfuConfig(null);
+      } else {
+        const enabled = Boolean(body?.enabled);
+        const url = typeof body?.url === 'string' ? body.url.trim().slice(0, 300) : '';
+        const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim().slice(0, 160) : '';
+        const incomingSecret = typeof body?.apiSecret === 'string' ? body.apiSecret.trim().slice(0, 256) : '';
+        const apiSecret = incomingSecret || adminSfuConfig?.apiSecret || '';
+
+        if (url && !isValidLiveKitUrl(url)) {
+          res.status(400).json({
+            ok: false,
+            error: 'URL LiveKit harus dimulai dengan wss:// atau ws:// (contoh: wss://project.livekit.cloud).',
+          });
+          return;
+        }
+        if (enabled && (!url || !apiKey || !apiSecret)) {
+          res.status(400).json({
+            ok: false,
+            error: 'Lengkapi URL LiveKit, API Key, dan API Secret untuk mengaktifkan mode SFU.',
+          });
+          return;
+        }
+
+        adminSfuConfig = { enabled, url, apiKey, apiSecret };
+        saveStoredSfuConfig(adminSfuConfig);
+      }
+
+      const publicStatus = getPublicSfuStatus();
+      for (const room of rooms.values()) {
+        broadcastToRoom(room, {
+          type: 'rtc:sfu-status',
+          sfuStatus: publicStatus,
+        });
+      }
+
+      res.json({ ok: true, status: publicStatus });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi LiveKit SFU.',
+      });
+    }
+  });
+
+  app.post('/api/admin/livekit-test', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+
+    try {
+      const body = req.body as { url?: unknown; apiKey?: unknown; apiSecret?: unknown } | undefined;
+      const effective = getEffectiveLiveKitConfig();
+      const url = typeof body?.url === 'string' && body.url.trim() ? body.url.trim().slice(0, 300) : effective.url;
+      const apiKey =
+        typeof body?.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim().slice(0, 160) : effective.apiKey;
+      const apiSecret =
+        typeof body?.apiSecret === 'string' && body.apiSecret.trim()
+          ? body.apiSecret.trim().slice(0, 256)
+          : effective.apiSecret;
+
+      if (!isValidLiveKitUrl(url) || !apiKey || !apiSecret) {
+        res.status(400).json({
+          ok: false,
+          error: 'URL LiveKit (wss://...), API Key, dan API Secret harus diisi untuk menguji token.',
+        });
+        return;
+      }
+
+      const at = new AccessToken(apiKey, apiSecret, {
+        identity: 'admin-healthcheck',
+        name: 'Admin Healthcheck',
+        ttl: '5m',
+      });
+      at.addGrant({
+        roomJoin: true,
+        room: 'healthcheck-room',
+        canPublish: false,
+        canSubscribe: false,
+      });
+      const jwt = await at.toJwt();
+
+      let reachable = false;
+      try {
+        const parsed = new URL(url);
+        const httpUrl = `${parsed.protocol === 'wss:' ? 'https:' : 'http:'}//${parsed.host}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4500);
+        const pingRes = await fetch(httpUrl, { method: 'GET', signal: controller.signal });
+        clearTimeout(timer);
+        reachable = pingRes.status > 0 && pingRes.status < 500;
+      } catch {
+        reachable = false;
+      }
+
+      res.json({
+        ok: true,
+        tokenIssued: Boolean(jwt),
+        reachable,
+        url,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal membuat token uji LiveKit.',
+      });
+    }
+  });
+
+  app.post('/api/livekit/token', async (req, res) => {
+    try {
+      const body = req.body as { roomId?: unknown; peerId?: unknown } | undefined;
+      const cleanRoomId = sanitizeRoomId(body?.roomId);
+      const cleanPeerId = typeof body?.peerId === 'string' ? body.peerId.trim().slice(0, 64) : '';
+
+      if (!cleanPeerId) {
+        res.status(400).json({ ok: false, error: 'Identitas peserta tidak valid.' });
+        return;
+      }
+
+      const room = rooms.get(cleanRoomId);
+      const participant = room?.participants.get(cleanPeerId);
+      if (!room || !participant) {
+        res.status(403).json({
+          ok: false,
+          error: 'Peserta belum tergabung ke ruangan WebSocket.',
+        });
+        return;
+      }
+
+      const effective = getEffectiveLiveKitConfig();
+      if (!effective.enabled || !effective.configured) {
+        res.status(503).json({
+          ok: false,
+          fallbackToMesh: true,
+          error: 'LiveKit SFU belum diaktifkan.',
+        });
+        return;
+      }
+
+      const at = new AccessToken(effective.apiKey, effective.apiSecret, {
+        identity: participant.id,
+        name: participant.name,
+        ttl: '6h',
+      });
+      at.addGrant({
+        roomJoin: true,
+        room: cleanRoomId,
+        canPublish: true,
+        canSubscribe: true,
+        canPublishData: false,
+      });
+
+      const token = await at.toJwt();
+      res.json({
+        ok: true,
+        token,
+        url: effective.url,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menerbitkan token LiveKit.',
+      });
+    }
   });
 
   app.post('/api/tts', async (req, res) => {
@@ -858,6 +1330,8 @@ async function startServer(): Promise<void> {
           roomId,
           hasPassword: Boolean(room.passwordHash),
           participants: serializeParticipants(room),
+          turnConfig: activeTurnConfig,
+          sfuStatus: getPublicSfuStatus(),
           screenRelay: room.screenRelay,
           sharedSnapshot: room.sharedSnapshot,
           sharedDocument: serializeDocumentMeta(room.sharedDocument),
@@ -951,9 +1425,18 @@ async function startServer(): Promise<void> {
       if (type === 'rtc:visible-peers') {
         const rawIds = Array.isArray(msg.visibleIds) ? msg.visibleIds : [];
         const nextSet = new Set<string>();
-        for (const id of rawIds) {
-          if (typeof id === 'string' && id !== sender.id && room.participants.has(id)) {
-            nextSet.add(id);
+        // In rooms with <= 6 participants, always keep all peers active so video is never paused with replaceTrack(null)
+        if (room.participants.size <= 6) {
+          for (const p of room.participants.values()) {
+            if (p.id !== sender.id) {
+              nextSet.add(p.id);
+            }
+          }
+        } else {
+          for (const id of rawIds) {
+            if (typeof id === 'string' && id !== sender.id && room.participants.has(id)) {
+              nextSet.add(id);
+            }
           }
         }
         const prevSet = room.watchingMap.get(sender.id) ?? new Set<string>();
@@ -1337,6 +1820,24 @@ async function startServer(): Promise<void> {
 
   wss.on('close', () => clearInterval(heartbeat));
 
+  app.get('/favicon.ico', (req, res) => {
+    const host = String(req.headers.host || req.hostname || '').toLowerCase();
+    const isZiiYou = !host.includes('rapatonline');
+    const publicRoot =
+      process.env.NODE_ENV === 'production'
+        ? path.resolve(__dirname, 'dist')
+        : path.resolve(__dirname, 'public');
+    const iconPath = isZiiYou
+      ? path.join(publicRoot, 'ziiyou-icon.svg')
+      : path.join(publicRoot, 'assets', 'aistudio', 'rapatonline-original-logo.png');
+    res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+    res.sendFile(iconPath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).end();
+      }
+    });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1346,14 +1847,35 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.endsWith('/index.html') || normalized.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          } else if (normalized.includes('/assets/') && !normalized.includes('/assets/aistudio/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+          }
+        },
+      }),
+    );
+    app.get('*', (req, res) => {
+      if (
+        req.path.startsWith('/assets/') ||
+        /\.(?:js|mjs|css|map|wasm|tflite|png|jpe?g|webp|svg|ico|json)$/i.test(req.path)
+      ) {
+        res.status(404).type('text/plain').send('Asset not found');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`RapatOnline server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Zii You! (RapatOnline) server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

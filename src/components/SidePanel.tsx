@@ -6,7 +6,6 @@ import {
   Film,
   FileText,
   Send,
-  Volume2,
   Mic,
   MicOff,
   Video,
@@ -15,9 +14,9 @@ import {
   Trash2,
   Copy,
   Check,
-  Loader2,
   LogIn,
   Hand,
+  Clock,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -25,11 +24,12 @@ import type {
   Participant,
   RecordedClip,
   SidePanelTab,
-  TtsVoiceName,
 } from '../types';
 import { formatBytes, formatDuration, getInitials } from '../utils/audio';
 import { buildInviteUrl, formatInviteMessage } from '../utils/invite';
-import { getActiveBrandName } from './ZiiYouLogo';
+import { formatRemainingRetention } from '../utils/recordingStorage';
+import { getActiveBrandName, isZiiYouBrandActive } from './ZiiYouLogo';
+import { type AppLang, getDateLocale, tr } from '../utils/i18n';
 
 interface SidePanelProps {
   activeTab: SidePanelTab;
@@ -38,19 +38,12 @@ interface SidePanelProps {
   roomCode: string;
   meetingTitle?: string;
   scheduledAt?: number;
+  scheduledEndAt?: number;
   roomPassword?: string;
   participants: Participant[];
   localPeerId: string;
   messages: ChatMessage[];
   onSendMessage: (text: string) => void;
-  onSpeakTts: (params: {
-    text: string;
-    voiceName: TtsVoiceName;
-    mode: 'single' | 'dialogue';
-    style: string;
-  }) => Promise<void>;
-  ttsLoading: boolean;
-  ttsError: string | null;
   recordings: RecordedClip[];
   onDeleteRecording: (id: string) => void;
   isSignedIn: boolean;
@@ -60,15 +53,8 @@ interface SidePanelProps {
   onAddNote: (content: string) => Promise<void>;
   onDeleteNote: (noteId: string) => Promise<void>;
   onSignIn: () => void;
+  lang?: AppLang;
 }
-
-const VOICE_OPTIONS: Array<{ value: TtsVoiceName; label: string }> = [
-  { value: 'Kore', label: 'Kore (Jernih)' },
-  { value: 'Puck', label: 'Puck (Cerah)' },
-  { value: 'Charon', label: 'Charon (Tenang)' },
-  { value: 'Fenrir', label: 'Fenrir (Tegas)' },
-  { value: 'Zephyr', label: 'Zephyr (Hangat)' },
-];
 
 export const SidePanel: React.FC<SidePanelProps> = ({
   activeTab,
@@ -77,14 +63,12 @@ export const SidePanel: React.FC<SidePanelProps> = ({
   roomCode,
   meetingTitle,
   scheduledAt,
+  scheduledEndAt,
   roomPassword,
   participants,
   localPeerId,
   messages,
   onSendMessage,
-  onSpeakTts,
-  ttsLoading,
-  ttsError,
   recordings,
   onDeleteRecording,
   isSignedIn,
@@ -94,27 +78,27 @@ export const SidePanel: React.FC<SidePanelProps> = ({
   onAddNote,
   onDeleteNote,
   onSignIn,
+  lang = 'id',
 }) => {
   const [draft, setDraft] = useState('');
   const [noteDraft, setNoteDraft] = useState('');
   const [noteBusy, setNoteBusy] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
-  const [voiceName, setVoiceName] = useState<TtsVoiceName>('Kore');
-  const [ttsMode, setTtsMode] = useState<'single' | 'dialogue'>('single');
-  const [ttsStyle, setTtsStyle] = useState('');
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [logoCheckedById, setLogoCheckedById] = useState<Record<string, boolean>>({});
 
   if (activeTab === 'none') return null;
 
   const handleCopyLink = async () => {
-    const url = buildInviteUrl({ roomCode, title: meetingTitle, scheduledAt });
+    const url = buildInviteUrl({ roomCode, title: meetingTitle, scheduledAt, scheduledEndAt });
     const text = formatInviteMessage({
       title: meetingTitle,
       roomCode,
       scheduledAt,
+      scheduledEndAt,
       password: roomPassword,
       url,
+      lang,
     });
     try {
       await navigator.clipboard.writeText(text);
@@ -125,24 +109,16 @@ export const SidePanel: React.FC<SidePanelProps> = ({
     }
   };
 
-  const handleSendText = (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitChatDraft = () => {
     const text = draft.trim();
     if (!text) return;
     onSendMessage(text);
     setDraft('');
   };
 
-  const handleSpeak = async () => {
-    const text = draft.trim();
-    if (!text || ttsLoading) return;
-    await onSpeakTts({
-      text,
-      voiceName,
-      mode: ttsMode,
-      style: ttsStyle,
-    });
-    setDraft('');
+  const handleSendText = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitChatDraft();
   };
 
   const handleSaveNote = async (e: React.FormEvent) => {
@@ -155,7 +131,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
       await onAddNote(clean);
       setNoteDraft('');
     } catch (err) {
-      setNoteError(err instanceof Error ? err.message : 'Gagal menyimpan catatan. Periksa koneksi Anda.');
+      setNoteError(err instanceof Error ? err.message : tr(lang, 'Gagal menyimpan catatan. Periksa koneksi Anda.', 'Failed to save note. Check your connection.'));
     } finally {
       setNoteBusy(false);
     }
@@ -166,45 +142,45 @@ export const SidePanel: React.FC<SidePanelProps> = ({
     try {
       await onDeleteNote(noteId);
     } catch (err) {
-      setNoteError(err instanceof Error ? err.message : 'Gagal menghapus catatan.');
+      setNoteError(err instanceof Error ? err.message : tr(lang, 'Gagal menghapus catatan.', 'Failed to delete note.'));
     }
   };
 
   const tabTitles: Record<Exclude<SidePanelTab, 'none'>, string> = {
-    participants: `Peserta (${participants.length})`,
-    chat: 'Obrolan Rapat',
-    notes: 'Catatan Rapat',
-    recordings: `Rekaman (${recordings.length})`,
+    participants: `${tr(lang, 'Peserta', 'Participants')} (${participants.length})`,
+    chat: tr(lang, 'Obrolan Rapat', 'Meeting Chat'),
+    notes: tr(lang, 'Catatan Rapat', 'Meeting Notes'),
+    recordings: `${tr(lang, 'Rekaman', 'Recordings')} (${recordings.length})`,
   };
 
   return (
-    <aside className="fixed inset-y-0 right-0 z-30 w-[min(92vw,340px)] sm:static sm:w-[350px] lg:w-[360px] shrink-0 bg-white border-l border-slate-200 flex flex-col h-full shadow-2xl sm:shadow-none">
+    <aside className="fixed inset-y-0 right-0 z-30 w-[min(92vw,340px)] sm:static sm:w-[350px] lg:w-[360px] shrink-0 bg-white dark:bg-zinc-900 border-l border-slate-200 dark:border-zinc-800 flex flex-col h-full shadow-2xl sm:shadow-none">
       {/* Side Panel Header */}
-      <div className="px-4 pt-3 pb-2.5 border-b border-slate-200 space-y-2.5">
+      <div className="px-4 pt-3 pb-2.5 border-b border-slate-200 dark:border-zinc-800 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-900">{tabTitles[activeTab]}</h2>
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{tabTitles[activeTab]}</h2>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Tutup panel"
-            className="w-7 h-7 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
+            aria-label={tr(lang, 'Tutup panel', 'Close panel')}
+            className="w-7 h-7 rounded-md text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
+        <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 dark:bg-zinc-950 rounded-lg border border-slate-200 dark:border-zinc-800">
           <button
             type="button"
             onClick={() => onSelectTab('participants')}
             className={`py-1.5 rounded-md text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
               activeTab === 'participants'
-                ? 'bg-white text-[#6D5CE7] shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-white dark:bg-zinc-800 text-[#6D5CE7] dark:text-[#A598FF] shadow-xs'
+                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
             <Users className="w-3.5 h-3.5" />
-            <span>Peserta</span>
+            <span>{tr(lang, 'Peserta', 'People')}</span>
           </button>
 
           <button
@@ -212,12 +188,12 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             onClick={() => onSelectTab('chat')}
             className={`py-1.5 rounded-md text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
               activeTab === 'chat'
-                ? 'bg-white text-[#6D5CE7] shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-white dark:bg-zinc-800 text-[#6D5CE7] dark:text-[#A598FF] shadow-xs'
+                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
             <MessageSquare className="w-3.5 h-3.5" />
-            <span>Obrolan</span>
+            <span>{tr(lang, 'Obrolan', 'Chat')}</span>
           </button>
 
           <button
@@ -225,12 +201,12 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             onClick={() => onSelectTab('notes')}
             className={`py-1.5 rounded-md text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
               activeTab === 'notes'
-                ? 'bg-white text-[#6D5CE7] shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-white dark:bg-zinc-800 text-[#6D5CE7] dark:text-[#A598FF] shadow-xs'
+                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
             <FileText className="w-3.5 h-3.5" />
-            <span>Catatan</span>
+            <span>{tr(lang, 'Catatan', 'Notes')}</span>
           </button>
 
           <button
@@ -238,12 +214,12 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             onClick={() => onSelectTab('recordings')}
             className={`py-1.5 rounded-md text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
               activeTab === 'recordings'
-                ? 'bg-white text-[#6D5CE7] shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-white dark:bg-zinc-800 text-[#6D5CE7] dark:text-[#A598FF] shadow-xs'
+                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
             <Film className="w-3.5 h-3.5" />
-            <span>Rekam</span>
+            <span>{tr(lang, 'Rekam', 'Clips')}</span>
           </button>
         </div>
       </div>
@@ -253,14 +229,14 @@ export const SidePanel: React.FC<SidePanelProps> = ({
         {activeTab === 'participants' && (
           <div className="space-y-3">
             {participants.some((p) => p.handRaised) && (
-              <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-medium text-amber-800 flex items-center gap-2">
-                <Hand className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-[11px] font-medium text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                <Hand className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                 <span>
-                  {participants.filter((p) => p.handRaised).length} peserta sedang mengangkat tangan
+                  {participants.filter((p) => p.handRaised).length} {tr(lang, 'peserta sedang mengangkat tangan', 'participant(s) raising hand')}
                 </span>
               </div>
             )}
-            <div className="divide-y divide-slate-200">
+            <div className="divide-y divide-slate-200 dark:divide-zinc-800">
               {[...participants]
                 .sort((a, b) => Number(Boolean(b.handRaised)) - Number(Boolean(a.handRaised)))
                 .map((p) => {
@@ -269,27 +245,27 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                     <div
                       key={p.id}
                       className={`py-2.5 flex items-center justify-between gap-3 ${
-                        p.handRaised ? 'bg-amber-50/50 -mx-2 px-2 rounded-lg' : ''
+                        p.handRaised ? 'bg-amber-50/50 dark:bg-amber-950/30 -mx-2 px-2 rounded-lg' : ''
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-100 to-teal-50 border border-violet-200 flex items-center justify-center text-xs font-semibold text-[#6D5CE7] shrink-0">
+                        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-100 to-teal-50 dark:from-violet-950/70 dark:to-teal-950/60 border border-violet-200 dark:border-violet-800/70 flex items-center justify-center text-xs font-semibold text-[#6D5CE7] dark:text-[#A598FF] shrink-0">
                           {getInitials(p.name)}
                         </div>
                         <div className="min-w-0">
-                          <p className="text-xs font-medium text-slate-900 truncate">
+                          <p className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
                             {p.name}
-                            {isSelf ? ' (Anda)' : ''}
+                            {isSelf ? tr(lang, ' (Anda)', ' (You)') : ''}
                           </p>
                           <div className="flex flex-wrap items-center gap-1.5">
                             {p.handRaised && (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
+                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
                                 <Hand className="w-3 h-3 shrink-0" />
-                                <span>Angkat tangan</span>
+                                <span>{tr(lang, 'Angkat tangan', 'Hand raised')}</span>
                               </span>
                             )}
                             {p.screenSharing && (
-                              <p className="text-[11px] font-medium text-[#0D9488]">Berbagi layar</p>
+                              <p className="text-[11px] font-medium text-[#0D9488] dark:text-teal-400">{tr(lang, 'Berbagi layar', 'Sharing screen')}</p>
                             )}
                           </div>
                         </div>
@@ -298,17 +274,17 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <span
                           className={`w-7 h-7 rounded flex items-center justify-center ${
-                            p.micOn ? 'text-slate-600' : 'text-[#EF4444]'
+                            p.micOn ? 'text-slate-600 dark:text-zinc-300' : 'text-[#EF4444]'
                           }`}
-                          title={p.micOn ? 'Mikrofon aktif' : 'Mikrofon mati'}
+                          title={p.micOn ? tr(lang, 'Mikrofon aktif', 'Mic on') : tr(lang, 'Mikrofon mati', 'Mic off')}
                         >
                           {p.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
                         </span>
                         <span
                           className={`w-7 h-7 rounded flex items-center justify-center ${
-                            p.camOn ? 'text-slate-600' : 'text-[#EF4444]'
+                            p.camOn ? 'text-slate-600 dark:text-zinc-300' : 'text-[#EF4444]'
                           }`}
-                          title={p.camOn ? 'Kamera aktif' : 'Kamera mati'}
+                          title={p.camOn ? tr(lang, 'Kamera aktif', 'Camera on') : tr(lang, 'Kamera mati', 'Camera off')}
                         >
                           {p.camOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
                         </span>
@@ -321,10 +297,10 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             <button
               type="button"
               onClick={handleCopyLink}
-              className="w-full h-9 px-3 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-medium text-[#0F766E] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full h-9 px-3 rounded-lg bg-teal-50 dark:bg-teal-950/50 hover:bg-teal-100 dark:hover:bg-teal-950/80 border border-teal-200 dark:border-teal-800 text-xs font-medium text-[#0F766E] dark:text-teal-300 flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               {copiedInvite ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedInvite ? 'Tautan Disalin' : 'Undang Peserta (Salin Tautan)'}</span>
+              <span>{copiedInvite ? tr(lang, 'Tautan Disalin', 'Link Copied') : tr(lang, 'Undang Peserta (Salin Tautan)', 'Invite Participants (Copy Link)')}</span>
             </button>
           </div>
         )}
@@ -334,130 +310,58 @@ export const SidePanel: React.FC<SidePanelProps> = ({
             <div className="flex-1 space-y-2.5 overflow-y-auto pr-1">
               {messages.length === 0 ? (
                 <div className="py-10 text-center space-y-1.5">
-                  <p className="text-xs font-medium text-slate-700">Belum ada obrolan</p>
-                  <p className="text-[11px] text-slate-500 leading-relaxed">
-                    Kirim pesan ke semua peserta atau klik Bacakan Suara untuk membacakannya secara audio.
+                  <p className="text-xs font-medium text-slate-700 dark:text-slate-200">{tr(lang, 'Belum ada obrolan', 'No messages yet')}</p>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
+                    {tr(lang, 'Kirim pesan teks ke semua peserta yang berada di ruang rapat.', 'Send a text message to everyone in the meeting room.')}
                   </p>
                 </div>
               ) : (
                 messages.map((m) => (
                   <div key={m.id} className="space-y-1">
                     <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-semibold text-slate-800 truncate">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
                         {m.senderName}
-                        {m.senderId === localPeerId ? ' (Anda)' : ''}
+                        {m.senderId === localPeerId ? tr(lang, ' (Anda)', ' (You)') : ''}
                       </span>
-                      <span className="text-slate-400 tabular-nums shrink-0">
-                        {new Date(m.timestamp).toLocaleTimeString('id-ID', {
+                      <span className="text-slate-400 dark:text-zinc-500 tabular-nums shrink-0">
+                        {new Date(m.timestamp).toLocaleTimeString(getDateLocale(lang), {
                           hour: '2-digit',
                           minute: '2-digit',
                         })}
                       </span>
                     </div>
-                    <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-900 whitespace-pre-wrap break-words leading-relaxed">
+                    <div className="rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 whitespace-pre-wrap break-words leading-relaxed">
                       {m.text}
-                      {m.hasTts && (
-                        <div className="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-[#6D5CE7]">
-                          <Volume2 className="w-3 h-3" />
-                          <span>Dibacakan sebagai suara</span>
-                        </div>
-                      )}
                     </div>
                   </div>
                 ))
               )}
             </div>
 
-            <form onSubmit={handleSendText} className="pt-3 border-t border-slate-200 space-y-2.5">
-              <div className="space-y-2 rounded-lg bg-slate-50 border border-slate-200 p-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-slate-700">Pembaca Suara (TTS)</span>
-                  <div className="flex items-center gap-1 p-0.5 bg-white rounded border border-slate-200">
-                    <button
-                      type="button"
-                      onClick={() => setTtsMode('single')}
-                      className={`px-2 py-0.5 text-[11px] rounded transition-colors cursor-pointer ${
-                        ttsMode === 'single'
-                          ? 'bg-[#6D5CE7] text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      1 Suara
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTtsMode('dialogue')}
-                      className={`px-2 py-0.5 text-[11px] rounded transition-colors cursor-pointer ${
-                        ttsMode === 'dialogue'
-                          ? 'bg-[#6D5CE7] text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Dialog
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-1.5">
-                  <select
-                    value={voiceName}
-                    onChange={(e) => setVoiceName(e.target.value as TtsVoiceName)}
-                    disabled={ttsMode === 'dialogue'}
-                    aria-label="Pilih suara"
-                    className="h-8 px-2 rounded bg-white border border-slate-200 text-[11px] text-slate-800 disabled:opacity-50 focus:outline-none focus:border-[#6D5CE7]"
-                  >
-                    {VOICE_OPTIONS.map((v) => (
-                      <option key={v.value} value={v.value}>
-                        {v.label}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={ttsStyle}
-                    onChange={(e) => setTtsStyle(e.target.value)}
-                    placeholder="Gaya (opsional)"
-                    maxLength={80}
-                    className="h-8 px-2 rounded bg-white border border-slate-200 text-[11px] text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#6D5CE7]"
-                  />
-                </div>
-              </div>
-
-              {ttsError && <p className="text-[11px] text-red-600 leading-relaxed">{ttsError}</p>}
-
+            <form onSubmit={handleSendText} className="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-2">
               <textarea
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    submitChatDraft();
+                  }
+                }}
                 rows={2}
-                placeholder={
-                  ttsMode === 'dialogue'
-                    ? 'Tulis 2 baris dialog untuk dibacakan...'
-                    : 'Ketik pesan untuk semua peserta...'
-                }
+                placeholder={tr(lang, 'Ketik pesan untuk semua peserta... (Enter untuk kirim)', 'Type a message to everyone... (Enter to send)')}
                 maxLength={1000}
-                className="w-full p-2.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#6D5CE7] resize-none"
+                className="w-full p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-slate-300 dark:border-zinc-700 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#6D5CE7] resize-none"
               />
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="submit"
-                  disabled={!draft.trim()}
-                  className="flex-1 h-9 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-slate-800 border border-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Kirim</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleSpeak}
-                  disabled={!draft.trim() || ttsLoading}
-                  className="flex-1 h-9 px-3 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  {ttsLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Volume2 className="w-3.5 h-3.5" />}
-                  <span>{ttsLoading ? 'Memproses...' : 'Bacakan Suara'}</span>
-                </button>
-              </div>
+              <button
+                type="submit"
+                disabled={!draft.trim()}
+                className="w-full h-9 px-3 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{tr(lang, 'Kirim Pesan', 'Send Message')}</span>
+              </button>
             </form>
           </div>
         )}
@@ -466,9 +370,9 @@ export const SidePanel: React.FC<SidePanelProps> = ({
           <div className="h-full flex flex-col justify-between gap-3">
             {!isSignedIn ? (
               <div className="py-12 text-center space-y-3">
-                <p className="text-xs font-medium text-slate-800">Masuk untuk menyimpan catatan rapat</p>
-                <p className="text-[11px] text-slate-500 leading-relaxed">
-                  Catatan rapat disimpan aman di akun Google Anda agar bisa dibuka kembali kapan saja.
+                <p className="text-xs font-medium text-slate-800 dark:text-slate-200">{tr(lang, 'Masuk untuk menyimpan catatan rapat', 'Sign in to save meeting notes')}</p>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
+                  {tr(lang, 'Catatan rapat disimpan aman di akun Google Anda agar bisa dibuka kembali kapan saja.', 'Meeting notes are securely stored in your Google account so you can revisit them anytime.')}
                 </p>
                 <button
                   type="button"
@@ -476,37 +380,37 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                   className="h-9 px-4 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
                   <LogIn className="w-3.5 h-3.5" />
-                  <span>Masuk dengan Google</span>
+                  <span>{tr(lang, 'Masuk dengan Google', 'Sign in with Google')}</span>
                 </button>
               </div>
             ) : !hasActiveMeetingDoc ? (
               <div className="py-12 text-center space-y-1.5">
-                <p className="text-xs font-medium text-slate-800">Menyiapkan penyimpanan rapat...</p>
-                <p className="text-[11px] text-slate-500">Mohon tunggu sebentar.</p>
+                <p className="text-xs font-medium text-slate-800 dark:text-slate-200">{tr(lang, 'Menyiapkan penyimpanan rapat...', 'Preparing meeting storage...')}</p>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400">{tr(lang, 'Mohon tunggu sebentar.', 'Please wait a moment.')}</p>
               </div>
             ) : (
               <>
                 <div className="flex-1 space-y-2.5 overflow-y-auto pr-1">
                   {notesLoading ? (
-                    <div className="py-6 text-center text-xs text-slate-500">Memuat catatan...</div>
+                    <div className="py-6 text-center text-xs text-slate-500 dark:text-zinc-400">{tr(lang, 'Memuat catatan...', 'Loading notes...')}</div>
                   ) : notes.length === 0 ? (
                     <div className="py-10 text-center space-y-1.5">
-                      <p className="text-xs font-medium text-slate-700">Belum ada catatan</p>
-                      <p className="text-[11px] text-slate-500 leading-relaxed">
-                        Catat poin penting rapat di bawah agar tersimpan di database Anda.
+                      <p className="text-xs font-medium text-slate-700 dark:text-slate-200">{tr(lang, 'Belum ada catatan', 'No notes yet')}</p>
+                      <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
+                        {tr(lang, 'Catat poin penting rapat di bawah agar tersimpan di database Anda.', 'Write important meeting notes below to save them in your account.')}
                       </p>
                     </div>
                   ) : (
                     notes.map((n) => (
                       <div
                         key={n.id}
-                        className="rounded-lg bg-slate-50 border border-slate-200 p-3 space-y-1.5"
+                        className="rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 p-3 space-y-1.5"
                       >
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                          <span className="font-medium text-slate-800 truncate">{n.authorName}</span>
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+                          <span className="font-medium text-slate-800 dark:text-slate-200 truncate">{n.authorName}</span>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className="tabular-nums">
-                              {new Date(n.createdAt).toLocaleTimeString('id-ID', {
+                              {new Date(n.createdAt).toLocaleTimeString(getDateLocale(lang), {
                                 hour: '2-digit',
                                 minute: '2-digit',
                               })}
@@ -514,14 +418,14 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleRemoveNote(n.id)}
-                              title="Hapus catatan"
-                              className="text-slate-400 hover:text-red-600 cursor-pointer"
+                              title={tr(lang, 'Hapus catatan', 'Delete note')}
+                              className="text-slate-400 dark:text-zinc-500 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </div>
-                        <p className="text-xs text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+                        <p className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
                           {n.content}
                         </p>
                       </div>
@@ -530,26 +434,26 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                 </div>
 
                 {noteError && (
-                  <p className="mt-2 p-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                  <p className="mt-2 p-2 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300">
                     {noteError}
                   </p>
                 )}
 
-                <form onSubmit={handleSaveNote} className="pt-3 border-t border-slate-200 space-y-2">
+                <form onSubmit={handleSaveNote} className="pt-3 border-t border-slate-200 dark:border-zinc-800 space-y-2">
                   <textarea
                     value={noteDraft}
                     onChange={(e) => setNoteDraft(e.target.value)}
                     rows={3}
-                    placeholder="Tulis catatan atau ringkasan rapat..."
+                    placeholder={tr(lang, 'Tulis catatan atau ringkasan rapat...', 'Write meeting notes or summary...')}
                     maxLength={1000}
-                    className="w-full p-2.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#6D5CE7] resize-none"
+                    className="w-full p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-slate-300 dark:border-zinc-700 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#6D5CE7] resize-none"
                   />
                   <button
                     type="submit"
                     disabled={!noteDraft.trim() || noteBusy}
                     className="w-full h-9 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] disabled:opacity-40 text-white text-xs font-semibold transition-colors cursor-pointer"
                   >
-                    {noteBusy ? 'Menyimpan...' : 'Simpan Catatan'}
+                    {noteBusy ? tr(lang, 'Menyimpan...', 'Saving...') : tr(lang, 'Simpan Catatan', 'Save Note')}
                   </button>
                 </form>
               </>
@@ -561,9 +465,9 @@ export const SidePanel: React.FC<SidePanelProps> = ({
           <div className="space-y-3">
             {recordings.length === 0 ? (
               <div className="py-12 text-center space-y-1.5">
-                <p className="text-xs font-medium text-slate-700">Belum ada rekaman</p>
-                <p className="text-[11px] text-slate-500 leading-relaxed">
-                  Klik tombol Record di bilah kontrol bawah untuk merekam rapat menjadi file video MP4.
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-200">{tr(lang, 'Belum ada rekaman', 'No recordings yet')}</p>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
+                  {tr(lang, 'Klik tombol Record di bilah kontrol bawah untuk merekam rapat menjadi file video MP4.', 'Click the Record button in the bottom toolbar to save your meeting as an MP4 video.')}
                 </p>
               </div>
             ) : (
@@ -576,12 +480,13 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                 const activeUrl = includeLogo && clip.watermarkedUrl ? clip.watermarkedUrl : clip.url;
                 const activeSizeBytes =
                   includeLogo && clip.watermarkedSizeBytes ? clip.watermarkedSizeBytes : clip.sizeBytes;
+                const brandSlug = isZiiYouBrandActive() ? 'ziiyou' : 'rapatonline';
                 const downloadFilename = includeLogo
-                  ? clip.filename.replace(/(\.[^.]+)$/, '-ziiyou$1')
+                  ? clip.filename.replace(/(\.[^.]+)$/, `-${brandSlug}$1`)
                   : clip.filename;
 
                 return (
-                <div key={clip.id} className="rounded-lg bg-slate-50 border border-slate-200 overflow-hidden">
+                <div key={clip.id} className="rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 overflow-hidden">
                   <video
                     key={`${clip.id}-${includeLogo ? 'logo' : 'clean'}`}
                     src={activeUrl}
@@ -591,20 +496,18 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                     className="w-full aspect-video bg-slate-900"
                   />
                   <div className="p-2.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
                       <span className="font-mono tabular-nums">{formatDuration(clip.durationSec)}</span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">{formatBytes(activeSizeBytes)}</span>
-                      <span className="ml-auto truncate text-slate-400">
-                        {new Date(clip.createdAt).toLocaleTimeString('id-ID', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
+                      <span className="ml-auto inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-medium tabular-nums">
+                        <Clock className="w-3 h-3" />
+                        <span>{formatRemainingRetention(clip.expiresAt, Date.now(), lang)}</span>
                       </span>
                     </div>
 
                     {hasWatermarkedVariant && (
-                      <label className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-white border border-slate-200 hover:border-violet-300 text-[11px] text-slate-700 cursor-pointer select-none transition-colors">
+                      <label className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:border-violet-300 dark:hover:border-violet-600 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer select-none transition-colors">
                         <span className="flex items-center gap-2 min-w-0">
                           <input
                             type="checkbox"
@@ -617,9 +520,9 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                             }
                             className="w-3.5 h-3.5 rounded accent-[#6D5CE7] cursor-pointer shrink-0"
                           />
-                          <span className="truncate font-medium">Sertakan watermark {getActiveBrandName()}</span>
+                          <span className="truncate font-medium">{tr(lang, 'Sertakan watermark', 'Include watermark')} {getActiveBrandName()}</span>
                         </span>
-                        <span className="text-[10px] text-slate-400 shrink-0">Pojok kanan atas</span>
+                        <span className="text-[10px] text-slate-400 dark:text-zinc-500 shrink-0">{tr(lang, 'Pojok kanan atas', 'Top right')}</span>
                       </label>
                     )}
 
@@ -630,13 +533,13 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                         className="flex-1 h-8 px-3 rounded bg-[#10B981] hover:bg-[#059669] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        <span>{isMp4 ? 'Unduh MP4' : 'Unduh WebM'}</span>
+                        <span>{isMp4 ? tr(lang, 'Unduh MP4', 'Download MP4') : tr(lang, 'Unduh WebM', 'Download WebM')}</span>
                       </a>
                       <button
                         type="button"
                         onClick={() => onDeleteRecording(clip.id)}
-                        aria-label="Hapus rekaman"
-                        className="h-8 w-8 rounded bg-white hover:bg-red-50 border border-slate-200 text-slate-500 hover:text-red-600 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                        aria-label={tr(lang, 'Hapus rekaman', 'Delete recording')}
+                        className="h-8 w-8 rounded bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/50 border border-slate-200 dark:border-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-red-400 flex items-center justify-center transition-colors cursor-pointer shrink-0"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

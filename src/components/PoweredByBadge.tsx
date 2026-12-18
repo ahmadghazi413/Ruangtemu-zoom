@@ -66,7 +66,7 @@ export const PoweredByBadge: React.FC<PoweredByBadgeProps> = ({ compact = false 
               draggable={false}
               loading="eager"
             />
-            <span className="font-semibold text-slate-800 text-xs sm:text-[13px] tracking-tight whitespace-nowrap">
+            <span className="font-semibold text-slate-800 dark:text-slate-100 text-xs sm:text-[13px] tracking-tight whitespace-nowrap">
               google studio
             </span>
           </div>

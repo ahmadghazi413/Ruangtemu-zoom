@@ -45,11 +45,14 @@ export interface ChatMessage {
 
 export interface RecordedClip {
   id: string;
+  roomCode?: string;
   url: string;
   watermarkedUrl?: string;
   filename: string;
   durationSec: number;
   createdAt: number;
+  expiresAt?: number;
+  autoStopped?: boolean;
   sizeBytes: number;
   watermarkedSizeBytes?: number;
   mimeType: string;
@@ -63,6 +66,7 @@ export interface MeetingRecord {
   status: 'scheduled' | 'active' | 'ended';
   participantCount: number;
   scheduledAt?: number;
+  scheduledEndAt?: number;
   hasPassword?: boolean;
   passcode?: string;
   createdAt: number;
@@ -73,6 +77,7 @@ export interface ScheduledInviteInfo {
   roomCode: string;
   title?: string;
   scheduledAt?: number;
+  scheduledEndAt?: number;
 }
 
 export interface MeetingNote {
@@ -103,7 +108,7 @@ export interface SharedDocumentMeta {
   senderId: string;
   senderName: string;
   title: string;
-  fileType: 'pdf' | 'docx' | 'pptx';
+  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx';
   totalPages: number;
   currentPage: number;
   aspectRatio: number;
@@ -149,3 +154,48 @@ export interface DomainTransitionConfig {
   updatedAt?: number;
 }
 
+export type AnnouncementDisplayMode = 'popup' | 'fullscreen';
+
+export type AnnouncementTargetSite = 'both' | 'rapatonline' | 'ziiyou';
+
+export interface SiteAnnouncementConfig {
+  enabled: boolean;
+  showTransitionLogo: boolean;
+  transitionBadgeText: string;
+  title: string;
+  message: string;
+  displayMode: AnnouncementDisplayMode;
+  targetSite: AnnouncementTargetSite;
+  buttonUrl: string;
+  buttonText: string;
+  updatedAt?: number;
+}
+
+export interface TurnConfig {
+  url: string;
+  username: string;
+  credential: string;
+}
+
+export interface SfuConfig {
+  enabled: boolean;
+  url: string;
+  apiKey: string;
+  apiSecret: string;
+  updatedAt?: number;
+}
+
+export interface SfuPublicStatus {
+  enabled: boolean;
+  configured: boolean;
+  url: string;
+  source: 'env' | 'admin' | 'none';
+}
+
+export interface UserProfileRecord {
+  uid: string;
+  displayName: string;
+  photoUrl?: string;
+  createdAt: number;
+  updatedAt: number;
+}

@@ -15,6 +15,7 @@ import {
   getDocs,
   getFirestore,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -23,7 +24,17 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import type { DomainTransitionConfig, MeetingNote, MeetingRecord } from './types';
+import type {
+  AnnouncementDisplayMode,
+  AnnouncementTargetSite,
+  DomainTransitionConfig,
+  MeetingNote,
+  MeetingRecord,
+  SfuConfig,
+  SiteAnnouncementConfig,
+  TurnConfig,
+  UserProfileRecord,
+} from './types';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -107,7 +118,7 @@ export function sanitizeRoomCodeForDb(raw: string): string {
     .replace(/[^a-z0-9\-_]/g, '')
     .slice(0, 48);
   if (cleaned.length >= 3) return cleaned;
-  return `ruang-${Math.floor(1000 + Math.random() * 9000)}`;
+  return `ziiyou-${Math.floor(1000 + Math.random() * 9000)}`;
 }
 
 export function sanitizeDisplayName(raw: string): string {
@@ -120,7 +131,11 @@ const syncedProfileSignatures = new Map<string, string>();
 
 export async function syncUserProfile(user: User): Promise<void> {
   if (!user.uid) return;
-  const displayName = sanitizeDisplayName(user.displayName || 'Pengguna RapatOnline');
+  const fallbackBrandUser =
+    typeof window === 'undefined' || !window.location.hostname.toLowerCase().includes('rapatonline')
+      ? 'Pengguna Zii You!'
+      : 'Pengguna RapatOnline';
+  const displayName = sanitizeDisplayName(user.displayName || fallbackBrandUser);
   const photoUrl = user.photoURL && user.photoURL.length <= 500 ? user.photoURL : undefined;
   const signature = `${displayName}|${photoUrl ?? ''}`;
 
@@ -207,6 +222,7 @@ export async function fetchUserMeetings(uid: string): Promise<MeetingRecord[]> {
         status,
         participantCount: Number(data.participantCount || 1),
         scheduledAt: typeof data.scheduledAt === 'number' ? data.scheduledAt : undefined,
+        scheduledEndAt: typeof data.scheduledEndAt === 'number' ? data.scheduledEndAt : undefined,
         hasPassword: typeof data.hasPassword === 'boolean' ? data.hasPassword : undefined,
         passcode: typeof data.passcode === 'string' ? data.passcode : undefined,
         createdAt: toMillis(data.createdAt),
@@ -241,6 +257,7 @@ export async function fetchAllActiveMeetings(): Promise<MeetingRecord[]> {
         status,
         participantCount: Number(data.participantCount || 1),
         scheduledAt: typeof data.scheduledAt === 'number' ? data.scheduledAt : undefined,
+        scheduledEndAt: typeof data.scheduledEndAt === 'number' ? data.scheduledEndAt : undefined,
         hasPassword: typeof data.hasPassword === 'boolean' ? data.hasPassword : undefined,
         passcode: typeof data.passcode === 'string' ? data.passcode : undefined,
         createdAt: toMillis(data.createdAt),
@@ -254,6 +271,55 @@ export async function fetchAllActiveMeetings(): Promise<MeetingRecord[]> {
   }
 }
 
+export async function fetchAnalyticsMeetings(maxDocs = 500): Promise<MeetingRecord[]> {
+  const path = 'meetings';
+  try {
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(maxDocs));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      const status: MeetingRecord['status'] =
+        data.status === 'ended' ? 'ended' : data.status === 'scheduled' ? 'scheduled' : 'active';
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId || ''),
+        roomCode: String(data.roomCode || ''),
+        title: String(data.title || 'Rapat'),
+        status,
+        participantCount: Number(data.participantCount || 1),
+        scheduledAt: typeof data.scheduledAt === 'number' ? data.scheduledAt : undefined,
+        scheduledEndAt: typeof data.scheduledEndAt === 'number' ? data.scheduledEndAt : undefined,
+        hasPassword: typeof data.hasPassword === 'boolean' ? data.hasPassword : undefined,
+        passcode: typeof data.passcode === 'string' ? data.passcode : undefined,
+        createdAt: toMillis(data.createdAt),
+        updatedAt: toMillis(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchAnalyticsUsers(maxDocs = 500): Promise<UserProfileRecord[]> {
+  const path = 'users';
+  try {
+    const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(maxDocs));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        uid: String(data.uid || d.id),
+        displayName: String(data.displayName || 'Pengguna'),
+        photoUrl: typeof data.photoUrl === 'string' ? data.photoUrl : undefined,
+        createdAt: toMillis(data.createdAt),
+        updatedAt: toMillis(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
 export async function createMeetingRecord(params: {
   ownerId: string;
   roomCode: string;
@@ -261,6 +327,7 @@ export async function createMeetingRecord(params: {
   status?: 'scheduled' | 'active';
   participantCount?: number;
   scheduledAt?: number;
+  scheduledEndAt?: number;
   passcode?: string;
 }): Promise<MeetingRecord> {
   const path = 'meetings';
@@ -275,6 +342,12 @@ export async function createMeetingRecord(params: {
     typeof params.scheduledAt === 'number' && Number.isFinite(params.scheduledAt) && params.scheduledAt > 0
       ? Math.round(params.scheduledAt)
       : undefined;
+  const scheduledEndAt =
+    typeof params.scheduledEndAt === 'number' &&
+    Number.isFinite(params.scheduledEndAt) &&
+    params.scheduledEndAt > 0
+      ? Math.round(params.scheduledEndAt)
+      : undefined;
 
   const payload: Record<string, unknown> = {
     ownerId: params.ownerId,
@@ -288,6 +361,9 @@ export async function createMeetingRecord(params: {
   };
   if (scheduledAt !== undefined) {
     payload.scheduledAt = scheduledAt;
+  }
+  if (scheduledEndAt !== undefined) {
+    payload.scheduledEndAt = scheduledEndAt;
   }
   if (hasPassword) {
     payload.passcode = cleanPasscode;
@@ -304,6 +380,7 @@ export async function createMeetingRecord(params: {
       status,
       participantCount,
       scheduledAt,
+      scheduledEndAt,
       hasPassword,
       passcode: hasPassword ? cleanPasscode : undefined,
       createdAt: now,
@@ -519,4 +596,218 @@ export async function saveDomainTransitionConfig(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+export const DEFAULT_SITE_ANNOUNCEMENT: SiteAnnouncementConfig = {
+  enabled: false,
+  showTransitionLogo: true,
+  transitionBadgeText: 'Sementara masih transisi',
+  title: '',
+  message: '',
+  displayMode: 'popup',
+  targetSite: 'both',
+  buttonUrl: '',
+  buttonText: '',
+};
+
+export function sanitizeAnnouncementUrl(raw: string): string {
+  const trimmed = raw.trim().slice(0, 500);
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript|file):/i.test(trimmed)) return '';
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.toString();
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+  if (/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}([/?#].*)?$/.test(trimmed)) {
+    try {
+      const parsed = new URL(`https://${trimmed}`);
+      return parsed.toString();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+export async function fetchSiteAnnouncementConfig(): Promise<SiteAnnouncementConfig | null> {
+  try {
+    const snap = await getDoc(doc(db, 'appSettings', 'siteAnnouncement'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const displayMode: AnnouncementDisplayMode =
+      data.displayMode === 'fullscreen' ? 'fullscreen' : 'popup';
+    const targetSite: AnnouncementTargetSite =
+      data.targetSite === 'rapatonline' || data.targetSite === 'ziiyou' ? data.targetSite : 'both';
+    return {
+      enabled: Boolean(data.enabled),
+      showTransitionLogo: data.showTransitionLogo !== false,
+      transitionBadgeText:
+        typeof data.transitionBadgeText === 'string'
+          ? data.transitionBadgeText.slice(0, 60)
+          : 'Sementara masih transisi',
+      title: typeof data.title === 'string' ? data.title.slice(0, 120) : '',
+      message: typeof data.message === 'string' ? data.message.slice(0, 2000) : '',
+      displayMode,
+      targetSite,
+      buttonUrl: typeof data.buttonUrl === 'string' ? data.buttonUrl.slice(0, 500) : '',
+      buttonText: typeof data.buttonText === 'string' ? data.buttonText.slice(0, 60) : '',
+      updatedAt: toMillis(data.updatedAt),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveSiteAnnouncementConfig(
+  config: SiteAnnouncementConfig,
+): Promise<SiteAnnouncementConfig> {
+  const path = 'appSettings/siteAnnouncement';
+  const cleanTitle = config.title.trim().slice(0, 120);
+  const cleanMessage = config.message.trim().slice(0, 2000);
+  if (config.enabled && !cleanTitle && !cleanMessage) {
+    throw new Error('Isi judul atau pesan pengumuman terlebih dahulu sebelum mengaktifkan.');
+  }
+  const cleanBadge = config.transitionBadgeText.trim().slice(0, 60);
+  const rawUrl = config.buttonUrl.trim().slice(0, 500);
+  const cleanUrl = rawUrl ? sanitizeAnnouncementUrl(rawUrl) : '';
+  if (rawUrl && !cleanUrl) {
+    throw new Error('Format link tidak valid. Gunakan https://... atau nama domain (misal ziiyou.com).');
+  }
+  const cleanButtonText = config.buttonText.trim().slice(0, 60);
+  const displayMode: AnnouncementDisplayMode =
+    config.displayMode === 'fullscreen' ? 'fullscreen' : 'popup';
+  const targetSite: AnnouncementTargetSite =
+    config.targetSite === 'rapatonline' || config.targetSite === 'ziiyou' ? config.targetSite : 'both';
+
+  try {
+    await auth.currentUser?.getIdToken();
+    await setDoc(doc(db, 'appSettings', 'siteAnnouncement'), {
+      enabled: Boolean(config.enabled),
+      showTransitionLogo: Boolean(config.showTransitionLogo),
+      transitionBadgeText: cleanBadge,
+      title: cleanTitle,
+      message: cleanMessage,
+      displayMode,
+      targetSite,
+      buttonUrl: cleanUrl,
+      buttonText: cleanButtonText,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      enabled: Boolean(config.enabled),
+      showTransitionLogo: Boolean(config.showTransitionLogo),
+      transitionBadgeText: cleanBadge,
+      title: cleanTitle,
+      message: cleanMessage,
+      displayMode,
+      targetSite,
+      buttonUrl: cleanUrl,
+      buttonText: cleanButtonText,
+      updatedAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchTurnServerConfig(): Promise<TurnConfig | null> {
+  const path = 'turnSettings/default';
+  try {
+    const snap = await getDoc(doc(db, 'turnSettings', 'default'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const url = typeof data.url === 'string' ? data.url.trim().slice(0, 500) : '';
+    if (!url) return null;
+    return {
+      url,
+      username: typeof data.username === 'string' ? data.username.trim().slice(0, 160) : '',
+      credential: typeof data.credential === 'string' ? data.credential.trim().slice(0, 160) : '',
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+    return null;
+  }
+}
+
+export async function saveTurnServerConfig(config: TurnConfig): Promise<TurnConfig> {
+  const path = 'turnSettings/default';
+  const cleanUrl = config.url.trim().slice(0, 500);
+  const cleanUsername = config.username.trim().slice(0, 160);
+  const cleanCredential = config.credential.trim().slice(0, 160);
+
+  try {
+    await auth.currentUser?.getIdToken();
+    await setDoc(doc(db, 'turnSettings', 'default'), {
+      url: cleanUrl,
+      username: cleanUsername,
+      credential: cleanCredential,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      url: cleanUrl,
+      username: cleanUsername,
+      credential: cleanCredential,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchSfuServerConfig(): Promise<SfuConfig | null> {
+  const path = 'sfuSettings/default';
+  try {
+    const snap = await getDoc(doc(db, 'sfuSettings', 'default'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      enabled: Boolean(data.enabled),
+      url: typeof data.url === 'string' ? data.url.trim().slice(0, 300) : '',
+      apiKey: typeof data.apiKey === 'string' ? data.apiKey.trim().slice(0, 160) : '',
+      apiSecret: typeof data.apiSecret === 'string' ? data.apiSecret.trim().slice(0, 256) : '',
+      updatedAt: toMillis(data.updatedAt),
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+    return null;
+  }
+}
+
+export async function saveSfuServerConfig(config: SfuConfig): Promise<SfuConfig> {
+  const path = 'sfuSettings/default';
+  const cleanUrl = config.url.trim().slice(0, 300);
+  const cleanApiKey = config.apiKey.trim().slice(0, 160);
+  const cleanApiSecret = config.apiSecret.trim().slice(0, 256);
+
+  try {
+    await auth.currentUser?.getIdToken();
+    await setDoc(doc(db, 'sfuSettings', 'default'), {
+      enabled: Boolean(config.enabled),
+      url: cleanUrl,
+      apiKey: cleanApiKey,
+      apiSecret: cleanApiSecret,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      enabled: Boolean(config.enabled),
+      url: cleanUrl,
+      apiKey: cleanApiKey,
+      apiSecret: cleanApiSecret,
+      updatedAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
 

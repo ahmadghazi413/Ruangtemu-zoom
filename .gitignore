@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+turn-config.json
+sfu-config.json

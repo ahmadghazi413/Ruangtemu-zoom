@@ -1,0 +1,16 @@
+<svg viewBox="0 0 64 64" width="64" height="64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="ziiTop" x1="6" y1="10" x2="58" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B6CF9"/>
+      <stop offset="100%" stop-color="#7C5CFA"/>
+    </linearGradient>
+    <linearGradient id="ziiBottom" x1="6" y1="54" x2="58" y2="35" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B9CE2"/>
+      <stop offset="55%" stop-color="#2BB8B3"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="3"/>
+  <path d="M13 15H51L32.8 29.2H13V15Z" fill="url(#ziiTop)"/>
+  <path d="M31.2 34.8H51V49H13L31.2 34.8Z" fill="url(#ziiBottom)"/>
+</svg>

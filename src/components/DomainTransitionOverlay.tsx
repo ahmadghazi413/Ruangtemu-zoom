@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowRight, Clock, ExternalLink, Shield, Sparkles, X } from 'lucide-react';
 import type { DomainTransitionConfig } from '../types';
+import { tr, type AppLang } from '../utils/i18n';
 import { ZiiYouLogo } from './ZiiYouLogo';
 
 export type DomainTransitionPreviewMode = 'none' | 'banner' | 'moved';
@@ -11,6 +12,7 @@ interface DomainTransitionOverlayProps {
   onClosePreview?: () => void;
   isAdminUser?: boolean;
   onOpenAdminFromBlock?: () => void;
+  lang?: AppLang;
 }
 
 export function isOnTargetDomain(newDomain: string): boolean {
@@ -33,6 +35,7 @@ export const DomainTransitionOverlay: React.FC<DomainTransitionOverlayProps> = (
   onClosePreview,
   isAdminUser = false,
   onOpenAdminFromBlock,
+  lang = 'id',
 }) => {
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
@@ -64,38 +67,58 @@ export const DomainTransitionOverlay: React.FC<DomainTransitionOverlayProps> = (
 
   if (showMovedPage) {
     return (
-      <div className="fixed inset-0 z-[100] bg-slate-50 flex flex-col items-center justify-center p-4 sm:p-6 overflow-y-auto">
+      <div className="fixed inset-0 z-[100] bg-slate-50 dark:bg-[#09090B] flex flex-col items-center justify-center p-4 sm:p-6 overflow-y-auto">
         {isPreview && (
-          <div className="mb-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-xs font-semibold">
-            <span>Mode Preview Halaman Setelah Masa Transisi Berakhir</span>
+          <div className="mb-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-amber-100 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs font-semibold">
+            <span>
+              {tr(
+                lang,
+                'Mode Preview Halaman Setelah Masa Transisi Berakhir',
+                'Post-Transition Page Preview Mode',
+              )}
+            </span>
             <button
               type="button"
               onClick={onClosePreview}
-              className="px-2 py-0.5 rounded-md bg-white border border-amber-300 hover:bg-amber-50 text-[11px] font-bold cursor-pointer"
+              className="px-2 py-0.5 rounded-md bg-white dark:bg-zinc-900 border border-amber-300 dark:border-amber-700 hover:bg-amber-50 dark:hover:bg-zinc-800 text-[11px] font-bold cursor-pointer"
             >
-              Tutup Preview
+              {tr(lang, 'Tutup Preview', 'Close Preview')}
             </button>
           </div>
         )}
 
-        <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-xl p-6 sm:p-8 text-center space-y-5">
+        <div className="w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-xl p-6 sm:p-8 text-center space-y-5">
           <div className="flex justify-center">
             <ZiiYouLogo size="lg" className="w-10 h-10 shrink-0" forceBrand="ziiyou" showWordmark />
           </div>
 
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-violet-50 border border-violet-200 text-[#6D5CE7] text-[11px] font-semibold">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800 text-[#6D5CE7] dark:text-[#A78BFA] text-[11px] font-semibold">
             <Sparkles className="w-3.5 h-3.5" />
-            <span>Pembaruan Alamat Resmi</span>
+            <span>{tr(lang, 'Pembaruan Alamat Resmi', 'Official Address Update')}</span>
           </div>
 
           <div className="space-y-2">
-            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-              Website Sudah Pindah ke {effectiveConfig.newBrandName}
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
+              {tr(
+                lang,
+                `Website Sudah Pindah ke ${effectiveConfig.newBrandName}`,
+                `We Have Moved to ${effectiveConfig.newBrandName}`,
+              )}
             </h1>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Layanan <strong>{effectiveConfig.oldBrandName}</strong> kini resmi pindah ke alamat baru di{' '}
-              <strong className="text-[#6D5CE7] font-mono">{effectiveConfig.newDomain}</strong>.
-              Lebih baik yuk pindah sekarang agar ruang rapat Anda tetap aktif dan lancar!
+            <p className="text-sm text-slate-600 dark:text-zinc-300 leading-relaxed">
+              {lang === 'en' ? (
+                <>
+                  <strong>{effectiveConfig.oldBrandName}</strong> has officially moved to{' '}
+                  <strong className="text-[#6D5CE7] dark:text-[#A78BFA] font-mono">{effectiveConfig.newDomain}</strong>.
+                  Switch now so your meeting rooms stay active and seamless!
+                </>
+              ) : (
+                <>
+                  Layanan <strong>{effectiveConfig.oldBrandName}</strong> kini resmi pindah ke alamat baru di{' '}
+                  <strong className="text-[#6D5CE7] dark:text-[#A78BFA] font-mono">{effectiveConfig.newDomain}</strong>.
+                  Lebih baik yuk pindah sekarang agar ruang rapat Anda tetap aktif dan lancar!
+                </>
+              )}
             </p>
           </div>
 
@@ -106,7 +129,13 @@ export const DomainTransitionOverlay: React.FC<DomainTransitionOverlayProps> = (
                 onClick={onClosePreview}
                 className="w-full h-11 rounded-xl bg-[#6D5CE7] hover:bg-[#5B46E5] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
               >
-                <span>Yuk Pindah Sekarang ke {effectiveConfig.newDomain}</span>
+                <span>
+                  {tr(
+                    lang,
+                    `Yuk Pindah Sekarang ke ${effectiveConfig.newDomain}`,
+                    `Move Now to ${effectiveConfig.newDomain}`,
+                  )}
+                </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             ) : (
@@ -114,24 +143,34 @@ export const DomainTransitionOverlay: React.FC<DomainTransitionOverlayProps> = (
                 href={targetUrl}
                 className="w-full h-11 rounded-xl bg-[#6D5CE7] hover:bg-[#5B46E5] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-sm transition-colors"
               >
-                <span>Yuk Pindah Sekarang ke {effectiveConfig.newDomain}</span>
+                <span>
+                  {tr(
+                    lang,
+                    `Yuk Pindah Sekarang ke ${effectiveConfig.newDomain}`,
+                    `Move Now to ${effectiveConfig.newDomain}`,
+                  )}
+                </span>
                 <ExternalLink className="w-4 h-4" />
               </a>
             )}
-            <p className="text-[11px] text-slate-400">
-              Link ruang rapat Anda akan otomatis terbawa ke alamat baru.
+            <p className="text-[11px] text-slate-400 dark:text-zinc-500">
+              {tr(
+                lang,
+                'Link ruang rapat Anda akan otomatis terbawa ke alamat baru.',
+                'Your meeting room link will carry over automatically to the new address.',
+              )}
             </p>
           </div>
 
           {!isPreview && isAdminUser && onOpenAdminFromBlock && (
-            <div className="pt-3 border-t border-slate-100">
+            <div className="pt-3 border-t border-slate-100 dark:border-zinc-800">
               <button
                 type="button"
                 onClick={onOpenAdminFromBlock}
-                className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
               >
                 <Shield className="w-3.5 h-3.5" />
-                <span>Pengaturan Transisi Admin</span>
+                <span>{tr(lang, 'Pengaturan Transisi Admin', 'Admin Transition Settings')}</span>
               </button>
             </div>
           )}
@@ -142,18 +181,33 @@ export const DomainTransitionOverlay: React.FC<DomainTransitionOverlayProps> = (
 
   if (showBanner) {
     return (
-      <div className="relative z-[90] w-full bg-gradient-to-r from-[#6D5CE7] via-violet-600 to-[#0D9488] text-white px-3 py-2 shadow-sm">
+      <div className="relative z-[90] w-full shrink-0 bg-gradient-to-r from-[#6D5CE7] via-violet-600 to-[#0D9488] text-white px-3 py-2 shadow-sm">
         <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 min-w-0">
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/15 text-[11px] font-semibold shrink-0">
               <Clock className="w-3 h-3" />
-              <span>{isPreview ? `${effectiveConfig.durationDays} hari tersisa` : `Sisa ${daysLeft} hari`}</span>
+              <span>
+                {isPreview
+                  ? tr(lang, `${effectiveConfig.durationDays} hari tersisa`, `${effectiveConfig.durationDays} days left`)
+                  : tr(lang, `Sisa ${daysLeft} hari`, `${daysLeft} days left`)}
+              </span>
             </span>
             <p className="font-medium leading-snug">
-              <strong>{effectiveConfig.oldBrandName}</strong> sedang masa transisi ke{' '}
-              <strong>{effectiveConfig.newBrandName}</strong>{' '}
-              (<span className="font-mono underline decoration-white/50">{effectiveConfig.newDomain}</span>).
-              Yuk biasakan buka alamat baru sebelum alamat ini ditutup!
+              {lang === 'en' ? (
+                <>
+                  <strong>{effectiveConfig.oldBrandName}</strong> is transitioning to{' '}
+                  <strong>{effectiveConfig.newBrandName}</strong>{' '}
+                  (<span className="font-mono underline decoration-white/50">{effectiveConfig.newDomain}</span>).
+                  Switch to the new address before this one closes!
+                </>
+              ) : (
+                <>
+                  <strong>{effectiveConfig.oldBrandName}</strong> sedang masa transisi ke{' '}
+                  <strong>{effectiveConfig.newBrandName}</strong>{' '}
+                  (<span className="font-mono underline decoration-white/50">{effectiveConfig.newDomain}</span>).
+                  Yuk biasakan buka alamat baru sebelum alamat ini ditutup!
+                </>
+              )}
             </p>
           </div>
 
@@ -164,7 +218,7 @@ export const DomainTransitionOverlay: React.FC<DomainTransitionOverlayProps> = (
                 onClick={onClosePreview}
                 className="h-7 px-3 rounded-lg bg-white text-[#6D5CE7] hover:bg-violet-50 font-semibold text-xs inline-flex items-center gap-1 transition-colors cursor-pointer"
               >
-                <span>Pindah Sekarang</span>
+                <span>{tr(lang, 'Pindah Sekarang', 'Move Now')}</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             ) : (
@@ -172,14 +226,14 @@ export const DomainTransitionOverlay: React.FC<DomainTransitionOverlayProps> = (
                 href={targetUrl}
                 className="h-7 px-3 rounded-lg bg-white text-[#6D5CE7] hover:bg-violet-50 font-semibold text-xs inline-flex items-center gap-1 transition-colors"
               >
-                <span>Pindah Sekarang</span>
+                <span>{tr(lang, 'Pindah Sekarang', 'Move Now')}</span>
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
             )}
             <button
               type="button"
               onClick={() => (isPreview ? onClosePreview?.() : setBannerDismissed(true))}
-              aria-label="Tutup pengumuman"
+              aria-label={tr(lang, 'Tutup pengumuman', 'Close notice')}
               className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />

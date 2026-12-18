@@ -3,6 +3,7 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import { PreJoinLobby } from './components/PreJoinLobby';
 import { MeetingRoom } from './components/MeetingRoom';
 import { DomainTransitionOverlay, type DomainTransitionPreviewMode } from './components/DomainTransitionOverlay';
+import { SiteAnnouncementOverlay } from './components/SiteAnnouncementOverlay';
 import { useMeetingRoom } from './hooks/useMeetingRoom';
 import { useMeetingRecorder } from './hooks/useMeetingRecorder';
 import { useVirtualBackground } from './hooks/useVirtualBackground';
@@ -17,6 +18,8 @@ import {
   endMeetingRecord,
   fetchDomainTransitionConfig,
   fetchMeetingNotes,
+  fetchSfuServerConfig,
+  fetchSiteAnnouncementConfig,
   fetchUserMeetings,
   sanitizeRoomCodeForDb,
   signInWithGoogle,
@@ -32,10 +35,10 @@ import type {
   MeetingRecord,
   ScreenQualityTier,
   SharedDocumentMeta,
-  TtsVoiceName,
+  SiteAnnouncementConfig,
   VirtualBgMode,
 } from './types';
-import { generateRoomCode, playUnaryWavAudio } from './utils/audio';
+import { generateRoomCode } from './utils/audio';
 import {
   buildInviteUrl,
   deleteGuestMeeting,
@@ -45,8 +48,11 @@ import {
   saveGuestMeeting,
 } from './utils/invite';
 import { isUltraLowRamDevice } from './utils/deviceTier';
+import { LANG_STORAGE_KEY, tr, type AppLang } from './utils/i18n';
 
 const CAMERA_ASPECT_STORAGE_KEY = 'ziiyou_camera_aspect';
+const THEME_STORAGE_KEY = 'ziiyou_theme';
+const SCHEDULED_MAX_OVERTIME_MS = 60 * 60 * 1000; // 60 minutes past scheduled end time
 
 function detectIsPcDevice(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return true;
@@ -99,13 +105,38 @@ export default function App() {
   const peerId = useMemo(() => createPeerId(), []);
   const incomingInvite = useMemo(() => parseInviteFromUrl(window.location.search), []);
 
-  const [name, setName] = useState('Peserta');
+  const [lang, setLang] = useState<AppLang>(() => {
+    try {
+      return window.localStorage.getItem(LANG_STORAGE_KEY) === 'en' ? 'en' : 'id';
+    } catch {
+      return 'id';
+    }
+  });
+  const langRef = useRef<AppLang>(lang);
+  langRef.current = lang;
+  const [name, setName] = useState(() => {
+    try {
+      return window.localStorage.getItem(LANG_STORAGE_KEY) === 'en' ? 'Participant' : 'Peserta';
+    } catch {
+      return 'Peserta';
+    }
+  });
   const [roomCode, setRoomCode] = useState(() => incomingInvite?.roomCode || generateRoomCode());
   const [roomPassword, setRoomPassword] = useState('');
   const [meetingTitle, setMeetingTitle] = useState(() => incomingInvite?.title || '');
   const [scheduledAt, setScheduledAt] = useState<number | undefined>(() => incomingInvite?.scheduledAt);
+  const [scheduledEndAt, setScheduledEndAt] = useState<number | undefined>(() => incomingInvite?.scheduledEndAt);
   const [roomError, setRoomError] = useState<string | null>(null);
+  const [scheduleAutoEndNotice, setScheduleAutoEndNotice] = useState<string | null>(null);
   const [joined, setJoined] = useState(false);
+  const joinedAtRef = useRef<number>(0);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
 
   // Firebase Auth & Firestore state
   const [authReady, setAuthReady] = useState(false);
@@ -185,18 +216,54 @@ export default function App() {
     effectiveLayout: 'top-bottom',
   });
 
-  const [ttsLoading, setTtsLoading] = useState(false);
-  const [ttsError, setTtsError] = useState<string | null>(null);
-  const [activeTtsNotice, setActiveTtsNotice] = useState<{ senderName: string; text: string } | null>(null);
-  const noticeTimerRef = useRef<number | null>(null);
   const [domainTransition, setDomainTransition] = useState<DomainTransitionConfig | null>(null);
   const [previewTransitionMode, setPreviewTransitionMode] = useState<DomainTransitionPreviewMode>('none');
   const [previewTransitionDraft, setPreviewTransitionDraft] = useState<DomainTransitionConfig | null>(null);
+  const [siteAnnouncement, setSiteAnnouncement] = useState<SiteAnnouncementConfig | null>(null);
+  const [previewAnnouncementDraft, setPreviewAnnouncementDraft] = useState<SiteAnnouncementConfig | null>(null);
   const [openAdminTrigger, setOpenAdminTrigger] = useState(0);
+  const lastAuthDisplayNameRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, lang);
+    } catch {
+      // ignore storage errors
+    }
+  }, [lang]);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const handleToggleLang = useCallback(() => {
+    setLang((prev) => {
+      const next: AppLang = prev === 'id' ? 'en' : 'id';
+      setName((curr) => {
+        if (curr === 'Peserta' && next === 'en') return 'Participant';
+        if (curr === 'Participant' && next === 'id') return 'Peserta';
+        return curr;
+      });
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     void fetchDomainTransitionConfig().then((cfg) => {
       if (cfg) setDomainTransition(cfg);
+    });
+    void fetchSiteAnnouncementConfig().then((cfg) => {
+      if (cfg) setSiteAnnouncement(cfg);
     });
   }, []);
 
@@ -221,11 +288,24 @@ export default function App() {
         setUser(nextUser);
         setAuthReady(true);
         if (nextUser) {
-          if (nextUser.displayName) {
-            setName((prev) => (prev === 'Peserta' || !prev.trim() ? nextUser.displayName! : prev));
+          const nextAuthName = nextUser.displayName?.trim() || null;
+          if (nextAuthName) {
+            setName((prev) =>
+              prev === 'Peserta' || prev === 'Participant' || !prev.trim() || prev === lastAuthDisplayNameRef.current
+                ? nextAuthName
+                : prev,
+            );
           }
+          lastAuthDisplayNameRef.current = nextAuthName;
           void syncUserProfile(nextUser).catch(() => undefined);
         } else {
+          const prevAuthName = lastAuthDisplayNameRef.current;
+          lastAuthDisplayNameRef.current = null;
+          if (prevAuthName) {
+            setName((prev) =>
+              prev === prevAuthName ? (langRef.current === 'en' ? 'Participant' : 'Peserta') : prev,
+            );
+          }
           setSavedMeetings([]);
           setActiveMeetingId(null);
           setNotes([]);
@@ -253,13 +333,52 @@ export default function App() {
     void loadMeetings(user.uid);
   }, [authReady, user?.uid, loadMeetings]);
 
+  useEffect(() => {
+    if (!authReady || !user || user.email !== 'ahmadghazi413@gmail.com') return;
+    let active = true;
+    void (async () => {
+      try {
+        const statusRes = await fetch('/api/livekit/status');
+        if (!active || !statusRes.ok) return;
+        const statusData = (await statusRes.json()) as { source?: 'env' | 'admin' | 'none' };
+        if (statusData.source && statusData.source !== 'none') return;
+        const stored = await fetchSfuServerConfig();
+        if (!active || !stored || !stored.url || !stored.apiKey || !stored.apiSecret) return;
+        const token = await user.getIdToken();
+        if (!active || !token) return;
+        await fetch('/api/admin/livekit-config', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            enabled: stored.enabled,
+            url: stored.url,
+            apiKey: stored.apiKey,
+            apiSecret: stored.apiSecret,
+          }),
+        });
+      } catch {
+        // ignore silent background SFU sync error
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [authReady, user]);
+
   const handleSignIn = useCallback(async () => {
     setAuthBusy(true);
     setAuthError(null);
     try {
       await signInWithGoogle();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Gagal masuk dengan Google.');
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : tr(langRef.current, 'Gagal masuk dengan Google.', 'Failed to sign in with Google.'),
+      );
     } finally {
       setAuthBusy(false);
     }
@@ -383,7 +502,13 @@ export default function App() {
   const initMedia = useCallback(
     async (camId?: string, micId?: string) => {
       if (!navigator.mediaDevices?.getUserMedia) {
-        setMediaError('Browser tidak mendukung akses kamera dan mikrofon.');
+        setMediaError(
+          tr(
+            langRef.current,
+            'Browser tidak mendukung akses kamera dan mikrofon.',
+            'Browser does not support camera and microphone access.',
+          ),
+        );
         return;
       }
       setMediaLoading(true);
@@ -434,14 +559,24 @@ export default function App() {
           replaceStreamTracks(audioOnly.getTracks());
           setCamOn(false);
           setMicOn(audioOnly.getAudioTracks().length > 0);
-          setMediaError('Kamera tidak tersedia atau izin ditolak. Mikrofon tetap aktif.');
+          setMediaError(
+            tr(
+              langRef.current,
+              'Kamera tidak tersedia atau izin ditolak. Mikrofon tetap aktif.',
+              'Camera is unavailable or permission was denied. Microphone stays active.',
+            ),
+          );
           await refreshDevices();
         } catch {
           replaceStreamTracks([]);
           setCamOn(false);
           setMicOn(false);
           setMediaError(
-            'Izin kamera dan mikrofon belum diberikan. Anda tetap dapat masuk ke ruang dan mengaktifkannya nanti.',
+            tr(
+              langRef.current,
+              'Izin kamera dan mikrofon belum diberikan. Anda tetap dapat masuk ke ruang dan mengaktifkannya nanti.',
+              'Camera and microphone permission was not granted. You can still join the room and turn them on later.',
+            ),
           );
         }
       } finally {
@@ -513,7 +648,7 @@ export default function App() {
       await refreshDevices();
     } catch {
       setMicOn(false);
-      setMediaError('Tidak dapat mengakses mikrofon.');
+      setMediaError(tr(langRef.current, 'Tidak dapat mengakses mikrofon.', 'Unable to access microphone.'));
     }
   }, [micOn, selectedMicId, refreshDevices]);
 
@@ -559,7 +694,7 @@ export default function App() {
       await refreshDevices();
     } catch {
       setCamOn(false);
-      setMediaError('Tidak dapat mengakses kamera.');
+      setMediaError(tr(langRef.current, 'Tidak dapat mengakses kamera.', 'Unable to access camera.'));
     }
   }, [camOn, selectedCamId, refreshDevices]);
 
@@ -593,7 +728,12 @@ export default function App() {
       new Promise((resolve, reject) => {
         const img = new Image();
         img.onload = () => resolve(img);
-        img.onerror = () => reject(new Error('Format gambar tidak dapat dibaca.'));
+        img.onerror = () =>
+          reject(
+            new Error(
+              tr(langRef.current, 'Format gambar tidak dapat dibaca.', 'Image format cannot be read.'),
+            ),
+          );
         img.src = src;
       });
 
@@ -606,7 +746,11 @@ export default function App() {
       canvas.width = Math.max(2, Math.round(img.width * scale));
       canvas.height = Math.max(2, Math.round(img.height * scale));
       const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Gagal memproses gambar latar.');
+      if (!ctx) {
+        throw new Error(
+          tr(langRef.current, 'Gagal memproses gambar latar.', 'Failed to process background image.'),
+        );
+      }
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
       setCustomBgImages((prev) => [dataUrl, ...prev.filter((u) => u !== dataUrl)].slice(0, 6));
@@ -681,7 +825,13 @@ export default function App() {
         setMediaRevision((r) => r + 1);
         await refreshDevices();
       } catch {
-        setMediaError('Tidak dapat mengganti perangkat mikrofon yang dipilih.');
+        setMediaError(
+          tr(
+            langRef.current,
+            'Tidak dapat mengganti perangkat mikrofon yang dipilih.',
+            'Unable to switch to the selected microphone device.',
+          ),
+        );
       }
     },
     [initMedia, joined, micOn, refreshDevices, selectedCamId],
@@ -692,16 +842,6 @@ export default function App() {
       prev?.getTracks().forEach((t) => t.stop());
       return null;
     });
-  }, []);
-
-  const showTtsBanner = useCallback((notice: { senderName: string; text: string }) => {
-    setActiveTtsNotice(notice);
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setActiveTtsNotice(null);
-    }, 6000);
   }, []);
 
   const ttsAudioBridgeRef = useRef<{
@@ -737,7 +877,8 @@ export default function App() {
     roomId: roomCode,
     roomPassword,
     peerId,
-    name: name.trim() || 'Peserta',
+    name: name.trim() || (lang === 'en' ? 'Participant' : 'Peserta'),
+    lang,
     joined,
     camOn,
     micOn,
@@ -749,7 +890,6 @@ export default function App() {
     localScreenStream: adaptiveP2PStream,
     mediaRevision,
     ttsAudioBridgeRef,
-    onIncomingTtsNotice: showTtsBanner,
     onRoomError: onRoomErrorBridge,
   });
 
@@ -763,6 +903,10 @@ export default function App() {
   useEffect(() => {
     setScreenRelayMode(room.participants.length >= 50);
   }, [room.participants.length]);
+
+  useEffect(() => {
+    (window as unknown as { __RAPAT_IN_ROOM__?: boolean }).__RAPAT_IN_ROOM__ = joined;
+  }, [joined]);
 
   const hasActivePresentation =
     Boolean(localScreenStream) ||
@@ -793,6 +937,7 @@ export default function App() {
     presentationViewport: room.presentationViewport,
     viewMode: roomViewState.viewMode,
     pinnedPeerId: roomViewState.pinnedPeerId,
+    lang,
   });
 
   useEffect(() => {
@@ -800,7 +945,7 @@ export default function App() {
     ttsAudioBridgeRef.current.mixerDest = recorder.mixerDestRef.current;
     roomErrorHandlerRef.current = (message: string) => {
       if (recorder.isRecording) {
-        recorder.stopRecording();
+        recorder.stopRecording('leave');
       }
       handleStopFullScreenShare();
       stopAllMedia();
@@ -812,6 +957,17 @@ export default function App() {
       setRoomError(message);
     };
   });
+
+  // Warn before closing tab directly while recording so user knows to stop or leave via button first
+  useEffect(() => {
+    if (!recorder.isRecording) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [recorder.isRecording]);
 
   // Update participantCount in Firestore when participant count increases (no-op writes skipped)
   useEffect(() => {
@@ -825,29 +981,50 @@ export default function App() {
 
   const formatDisplayMediaError = useCallback((err: unknown): string => {
     const raw = err instanceof Error ? err.message : String(err);
-    const name = err instanceof Error ? err.name : '';
+    const errName = err instanceof Error ? err.name : '';
     const lower = raw.toLowerCase();
+    const curLang = langRef.current;
 
     if (lower.includes('permissions policy') || lower.includes('disallowed')) {
-      return 'Berbagi layar diblokir oleh kebijakan iframe preview. Buka halaman aplikasi ini di tab browser baru untuk memakai Share Layar, atau gunakan fitur Unggah Gambar.';
+      return tr(
+        curLang,
+        'Berbagi layar diblokir oleh kebijakan iframe preview. Buka halaman aplikasi ini di tab browser baru untuk memakai Share Layar, atau gunakan fitur Unggah Gambar.',
+        'Screen sharing is blocked by iframe preview policy. Open this app in a new browser tab to use Screen Share, or use Upload Image.',
+      );
     }
-    if (name === 'NotAllowedError' || lower.includes('permission denied')) {
-      return 'Izin berbagi layar ditolak atau dibatalkan. Pastikan Anda memilih layar/jendela saat popup muncul dan izin Screen Recording browser/perangkat aktif.';
+    if (errName === 'NotAllowedError' || lower.includes('permission denied')) {
+      return tr(
+        curLang,
+        'Izin berbagi layar ditolak atau dibatalkan. Pastikan Anda memilih layar/jendela saat popup muncul dan izin Screen Recording browser/perangkat aktif.',
+        'Screen sharing permission was denied or cancelled. Make sure you pick a screen/window and grant Screen Recording access.',
+      );
     }
-    if (name === 'NotFoundError') {
-      return 'Tidak ditemukan layar atau jendela yang dapat dibagikan.';
+    if (errName === 'NotFoundError') {
+      return tr(
+        curLang,
+        'Tidak ditemukan layar atau jendela yang dapat dibagikan.',
+        'No shareable screen or window was found.',
+      );
     }
-    if (name === 'NotSupportedError' || name === 'TypeError') {
-      return 'Browser atau perangkat ini tidak mendukung Share Layar langsung. Silakan gunakan opsi Unggah Gambar / Screenshot.';
+    if (errName === 'NotSupportedError' || errName === 'TypeError') {
+      return tr(
+        curLang,
+        'Browser atau perangkat ini tidak mendukung Share Layar langsung. Silakan gunakan opsi Unggah Gambar / Screenshot.',
+        'This browser or device does not support live Screen Share. Please use Upload Image / Screenshot instead.',
+      );
     }
-    return raw || 'Gagal memulai berbagi layar.';
+    return raw || tr(curLang, 'Gagal memulai berbagi layar.', 'Failed to start screen sharing.');
   }, []);
 
   const handleStartFullScreenShare = useCallback(
     async (withAudio: boolean) => {
       if (!navigator.mediaDevices?.getDisplayMedia) {
         throw new Error(
-          'Browser atau perangkat ini (misalnya browser HP) tidak mendukung Share Layar langsung. Gunakan opsi Unggah Gambar untuk membagikan tangkapan layar.',
+          tr(
+            langRef.current,
+            'Browser atau perangkat ini (misalnya browser HP) tidak mendukung Share Layar langsung. Gunakan opsi Unggah Gambar untuk membagikan tangkapan layar.',
+            'This browser or device (e.g. mobile browser) does not support live Screen Share. Use Upload Image to share a screenshot.',
+          ),
         );
       }
 
@@ -928,53 +1105,15 @@ export default function App() {
     [room, formatDisplayMediaError],
   );
 
-  const handleSpeakTts = useCallback(
-    async (params: {
-      text: string;
-      voiceName: TtsVoiceName;
-      mode: 'single' | 'dialogue';
-      style: string;
-    }) => {
-      setTtsLoading(true);
-      setTtsError(null);
-      try {
-        const res = await fetch('/api/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: params.text,
-            voiceName: params.voiceName,
-            mode: params.mode,
-            style: params.style,
-          }),
-        });
-        const data = (await res.json()) as { audioBase64?: string; error?: string };
-        if (!res.ok || !data.audioBase64) {
-          throw new Error(data.error || 'Gagal membuat suara dari teks.');
-        }
-
-        room.sendChatMessage(params.text, true);
-        room.broadcastTtsAudio(data.audioBase64, params.text);
-        showTtsBanner({ senderName: name.trim() || 'Anda', text: params.text });
-
-        await playUnaryWavAudio(
-          data.audioBase64,
-          recorder.audioCtxRef.current,
-          recorder.mixerDestRef.current,
-        );
-      } catch (err) {
-        setTtsError(err instanceof Error ? err.message : 'Gagal membacakan suara.');
-      } finally {
-        setTtsLoading(false);
-      }
-    },
-    [room, name, showTtsBanner, recorder.audioCtxRef, recorder.mixerDestRef],
-  );
 
   const handleCaptureScreenSnapshot = useCallback(async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
       throw new Error(
-        'Browser atau perangkat ini tidak mendukung pengambilan tangkapan layar otomatis. Gunakan opsi Unggah Gambar.',
+        tr(
+          langRef.current,
+          'Browser atau perangkat ini tidak mendukung pengambilan tangkapan layar otomatis. Gunakan opsi Unggah Gambar.',
+          'This browser or device does not support automatic screen capture. Use Upload Image instead.',
+        ),
       );
     }
 
@@ -1009,12 +1148,20 @@ export default function App() {
       canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
 
       const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Gagal memproses gambar tangkapan layar.');
+      if (!ctx) {
+        throw new Error(
+          tr(
+            langRef.current,
+            'Gagal memproses gambar tangkapan layar.',
+            'Failed to process screenshot image.',
+          ),
+        );
+      }
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
       const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
       handleStopFullScreenShare();
-      room.shareSnapshot(dataUrl, 'Tangkapan Layar');
+      room.shareSnapshot(dataUrl, tr(langRef.current, 'Tangkapan Layar', 'Screenshot'));
     } finally {
       stream.getTracks().forEach((t) => t.stop());
     }
@@ -1026,7 +1173,16 @@ export default function App() {
         new Promise((resolve, reject) => {
           const img = new Image();
           img.onload = () => resolve(img);
-          img.onerror = () => reject(new Error('Format gambar tidak dapat dibaca oleh browser.'));
+          img.onerror = () =>
+            reject(
+              new Error(
+                tr(
+                  langRef.current,
+                  'Format gambar tidak dapat dibaca oleh browser.',
+                  'Image format cannot be read by this browser.',
+                ),
+              ),
+            );
           img.src = src;
         });
 
@@ -1041,12 +1197,29 @@ export default function App() {
             reader.onload = () => {
               const res = typeof reader.result === 'string' ? reader.result : '';
               if (!res.startsWith('data:image/')) {
-                reject(new Error('File yang dipilih bukan gambar yang valid.'));
+                reject(
+                  new Error(
+                    tr(
+                      langRef.current,
+                      'File yang dipilih bukan gambar yang valid.',
+                      'The selected file is not a valid image.',
+                    ),
+                  ),
+                );
                 return;
               }
               resolve(res);
             };
-            reader.onerror = () => reject(new Error('Gagal membaca file gambar dari perangkat.'));
+            reader.onerror = () =>
+              reject(
+                new Error(
+                  tr(
+                    langRef.current,
+                    'Gagal membaca file gambar dari perangkat.',
+                    'Failed to read image file from your device.',
+                  ),
+                ),
+              );
             reader.readAsDataURL(file);
           });
           img = await loadImage(dataUrl);
@@ -1059,11 +1232,20 @@ export default function App() {
         canvas.height = Math.max(1, Math.round(img.height * scale));
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          throw new Error('Gagal memproses gambar untuk ditampilkan.');
+          throw new Error(
+            tr(
+              langRef.current,
+              'Gagal memproses gambar untuk ditampilkan.',
+              'Failed to process image for display.',
+            ),
+          );
         }
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         handleStopFullScreenShare();
-        room.shareSnapshot(canvas.toDataURL('image/jpeg', 0.88), file.name || 'Tangkapan Layar');
+        room.shareSnapshot(
+          canvas.toDataURL('image/jpeg', 0.88),
+          file.name || tr(langRef.current, 'Tangkapan Layar', 'Screenshot'),
+        );
       } finally {
         URL.revokeObjectURL(objectUrl);
       }
@@ -1073,10 +1255,30 @@ export default function App() {
 
   const handleUploadDocumentFile = useCallback(
     async (file: File, onProgress?: (status: string) => void): Promise<void> => {
-      onProgress?.('Menyiapkan pembaca dokumen...');
-      const { parseProjectDocumentFile } = await import('./utils/documentParser');
+      onProgress?.(tr(langRef.current, 'Menyiapkan pembaca dokumen...', 'Preparing document reader...'));
+      let parseProjectDocumentFile: typeof import('./utils/documentParser').parseProjectDocumentFile;
+      try {
+        ({ parseProjectDocumentFile } = await import('./utils/documentParser'));
+      } catch {
+        await new Promise((r) => window.setTimeout(r, 350));
+        try {
+          ({ parseProjectDocumentFile } = await import('./utils/documentParser'));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/dynamically imported module|importing a module script|loading chunk|failed to fetch/i.test(msg)) {
+            throw new Error(
+              tr(
+                langRef.current,
+                'Halaman perlu dimuat ulang karena aplikasi baru saja diperbarui. Tekan "Muat Ulang Halaman" di bawah lalu bagikan file PDF/Word/Excel/PPT kembali.',
+                'The page needs to be reloaded because the app was just updated. Press "Reload Page" below and share your PDF/Word/Excel/PPT file again.',
+              ),
+            );
+          }
+          throw err;
+        }
+      }
       const parsed = await parseProjectDocumentFile(file, onProgress);
-      onProgress?.('Mengunggah materi ke ruang rapat...');
+      onProgress?.(tr(langRef.current, 'Mengunggah materi ke ruang rapat...', 'Uploading presentation to meeting room...'));
 
       const uploadOnce = async () =>
         fetch(`/api/rooms/${encodeURIComponent(roomCode)}/document`, {
@@ -1095,20 +1297,44 @@ export default function App() {
       try {
         res = await uploadOnce();
       } catch {
-        onProgress?.('Menyambung ulang & mengirim ulang materi...');
+        onProgress?.(tr(langRef.current, 'Menyambung ulang & mengirim ulang materi...', 'Reconnecting & retrying upload...'));
         await new Promise((r) => window.setTimeout(r, 2500));
         res = await uploadOnce();
       }
 
       if (res.status === 403 || res.status === 404) {
-        onProgress?.('Menunggu koneksi ruang rapat pulih...');
+        onProgress?.(tr(langRef.current, 'Menunggu koneksi ruang rapat pulih...', 'Waiting for room connection to recover...'));
         await new Promise((r) => window.setTimeout(r, 2500));
         res = await uploadOnce();
       }
 
-      const data = (await res.json()) as { document?: SharedDocumentMeta; error?: string };
+      const rawBody = await res.text();
+      let data: { document?: SharedDocumentMeta; error?: string } = {};
+      if (rawBody) {
+        try {
+          data = JSON.parse(rawBody) as { document?: SharedDocumentMeta; error?: string };
+        } catch {
+          data = {};
+        }
+      }
       if (!res.ok || !data.document) {
-        throw new Error(data.error || 'Gagal membagikan file materi ke ruang rapat.');
+        if (res.status === 413) {
+          throw new Error(
+            tr(
+              langRef.current,
+              'Ukuran materi terlalu besar untuk dikirim sekaligus. Kurangi jumlah halaman atau bagikan per bagian.',
+              'Presentation file is too large to upload at once. Reduce the page count or split into smaller files.',
+            ),
+          );
+        }
+        throw new Error(
+          data.error ||
+            tr(
+              langRef.current,
+              'Gagal membagikan file materi ke ruang rapat.',
+              'Failed to share document file to the meeting room.',
+            ),
+        );
       }
       handleStopFullScreenShare();
       room.setSharedDocument(data.document);
@@ -1142,13 +1368,17 @@ export default function App() {
       overridePasscode?: string,
       overrideTitle?: string,
       overrideScheduledAt?: number,
+      overrideScheduledEndAt?: number,
     ) => {
       if (!user || ensuringMeetingRef.current) return;
       ensuringMeetingRef.current = true;
       lastSavedCountRef.current = existingDoc?.participantCount ?? 1;
       const effectivePasscode = overridePasscode ?? roomPassword;
-      const effectiveTitle = (overrideTitle ?? meetingTitle).trim() || `Rapat ${cleanCode}`;
+      const effectiveTitle =
+        (overrideTitle ?? meetingTitle).trim() ||
+        `${tr(langRef.current, 'Rapat', 'Meeting')} ${cleanCode}`;
       const effectiveSched = overrideScheduledAt ?? scheduledAt;
+      const effectiveSchedEnd = overrideScheduledEndAt ?? scheduledEndAt;
 
       try {
         if (existingDoc && existingDoc.status === 'scheduled') {
@@ -1186,6 +1416,7 @@ export default function App() {
           status: 'active',
           participantCount: 1,
           scheduledAt: effectiveSched,
+          scheduledEndAt: effectiveSchedEnd,
           passcode: effectivePasscode,
         });
         setActiveMeetingId(created.id);
@@ -1195,7 +1426,7 @@ export default function App() {
         ensuringMeetingRef.current = false;
       }
     },
-    [user, meetingTitle, roomPassword, scheduledAt],
+    [user, meetingTitle, roomPassword, scheduledAt, scheduledEndAt],
   );
 
   // Create or activate the Firestore meeting doc only after WebSocket admission succeeds
@@ -1212,34 +1443,49 @@ export default function App() {
       rawCode: string,
       existingDoc?: MeetingRecord,
       overrideTitle?: string,
-      overrideSched?: number,
+      overrideSched?: number | null,
+      overrideSchedEnd?: number | null,
     ) => {
       const cleanCode = sanitizeRoomCodeForDb(normalizeRoomInput(rawCode) || rawCode);
+      const effectiveSched = overrideSched === null ? undefined : (overrideSched ?? scheduledAt);
+      const effectiveSchedEnd = overrideSchedEnd === null ? undefined : (overrideSchedEnd ?? scheduledEndAt);
       setRoomError(null);
+      setScheduleAutoEndNotice(null);
       setRoomCode(cleanCode);
       pendingDocRef.current = existingDoc ?? null;
       const nextUrl = buildInviteUrl({
         roomCode: cleanCode,
         title: overrideTitle ?? meetingTitle,
-        scheduledAt: overrideSched ?? scheduledAt,
+        scheduledAt: effectiveSched,
+        scheduledEndAt: effectiveSchedEnd,
       });
       const parsedUrl = new URL(nextUrl);
       window.history.replaceState(null, '', `${parsedUrl.pathname}${parsedUrl.search}`);
+      joinedAtRef.current = Date.now();
       setJoined(true);
       void ensureMedia();
     },
-    [meetingTitle, scheduledAt, ensureMedia],
+    [meetingTitle, scheduledAt, scheduledEndAt, ensureMedia],
   );
 
-  const handleJoin = useCallback(() => {
-    joinWithCode(roomCode);
-  }, [joinWithCode, roomCode]);
+  const handleJoin = useCallback(
+    (overrideRoomCode?: string) => {
+      joinWithCode(overrideRoomCode || roomCode);
+    },
+    [joinWithCode, roomCode],
+  );
 
-  const handleNewMeeting = useCallback(() => {
-    const freshCode = generateRoomCode();
-    setScheduledAt(undefined);
-    joinWithCode(freshCode, undefined, meetingTitle, undefined);
-  }, [joinWithCode, meetingTitle]);
+  const handleNewMeeting = useCallback(
+    (overrideRoomCode?: string) => {
+      const freshCode = overrideRoomCode
+        ? sanitizeRoomCodeForDb(normalizeRoomInput(overrideRoomCode) || overrideRoomCode)
+        : generateRoomCode();
+      setScheduledAt(undefined);
+      setScheduledEndAt(undefined);
+      joinWithCode(freshCode, undefined, meetingTitle, null, null);
+    },
+    [joinWithCode, meetingTitle],
+  );
 
   const handleScheduleMeeting = useCallback(
     async (params: {
@@ -1247,6 +1493,7 @@ export default function App() {
       roomCode: string;
       password: string;
       scheduledAt: number;
+      scheduledEndAt?: number;
     }): Promise<MeetingRecord> => {
       const cleanCode = sanitizeRoomCodeForDb(normalizeRoomInput(params.roomCode));
       if (user) {
@@ -1257,6 +1504,7 @@ export default function App() {
           status: 'scheduled',
           participantCount: 1,
           scheduledAt: params.scheduledAt,
+          scheduledEndAt: params.scheduledEndAt,
           passcode: params.password,
         });
         setSavedMeetings((prev) => [created, ...prev]);
@@ -1268,10 +1516,11 @@ export default function App() {
         id: `guest-${now}-${Math.random().toString(36).slice(2, 7)}`,
         ownerId: 'guest',
         roomCode: cleanCode,
-        title: params.title.trim() || `Rapat ${cleanCode}`,
+        title: params.title.trim() || `${tr(langRef.current, 'Rapat', 'Meeting')} ${cleanCode}`,
         status: 'scheduled',
         participantCount: 1,
         scheduledAt: params.scheduledAt,
+        scheduledEndAt: params.scheduledEndAt,
         hasPassword: Boolean(params.password.trim()),
         passcode: params.password.trim() || undefined,
         createdAt: now,
@@ -1288,8 +1537,9 @@ export default function App() {
       const nextPass = meeting.passcode ?? '';
       setMeetingTitle(meeting.title);
       setScheduledAt(meeting.scheduledAt);
+      setScheduledEndAt(meeting.scheduledEndAt);
       setRoomPassword(nextPass);
-      joinWithCode(meeting.roomCode, meeting, meeting.title, meeting.scheduledAt);
+      joinWithCode(meeting.roomCode, meeting, meeting.title, meeting.scheduledAt, meeting.scheduledEndAt);
     },
     [joinWithCode],
   );
@@ -1308,7 +1558,13 @@ export default function App() {
             setNotes([]);
           }
         } catch {
-          setAuthError('Gagal menghapus jadwal rapat. Coba muat ulang halaman lalu coba lagi.');
+          setAuthError(
+            tr(
+              langRef.current,
+              'Gagal menghapus jadwal rapat. Coba muat ulang halaman lalu coba lagi.',
+              'Failed to delete meeting schedule. Reload the page and try again.',
+            ),
+          );
         } finally {
           deletingMeetingIdsRef.current.delete(meetingId);
         }
@@ -1325,7 +1581,7 @@ export default function App() {
       const created = await addMeetingNote({
         meetingId: activeMeetingId,
         authorId: user.uid,
-        authorName: name.trim() || user.displayName || 'Peserta',
+        authorName: name.trim() || user.displayName || tr(langRef.current, 'Peserta', 'Participant'),
         content,
       });
       setNotes((prev) => [...prev, created]);
@@ -1344,7 +1600,7 @@ export default function App() {
 
   const handleLeaveRoom = useCallback(() => {
     if (recorder.isRecording) {
-      recorder.stopRecording();
+      recorder.stopRecording('leave');
     }
     handleStopFullScreenShare();
     stopAllMedia();
@@ -1353,6 +1609,7 @@ export default function App() {
     pendingDocRef.current = null;
     setHandRaised(false);
     setScreenRelayMode(false);
+    setRoomError(null);
     setJoined(false);
     setActiveMeetingId(null);
     setNotes([]);
@@ -1366,14 +1623,49 @@ export default function App() {
     }
   }, [recorder, handleStopFullScreenShare, stopAllMedia, activeMeetingId, user, isSpectating, loadMeetings]);
 
+  const scheduledAutoEndAt = useMemo(() => {
+    if (!joined || !scheduledEndAt || scheduledEndAt <= 0) return undefined;
+    const base = Math.max(scheduledEndAt, joinedAtRef.current || Date.now());
+    return base + SCHEDULED_MAX_OVERTIME_MS;
+  }, [joined, scheduledEndAt]);
+
+  // Auto-end scheduled room only after max 60m overtime past estimated end time (if forgotten open)
+  useEffect(() => {
+    if (!joined || !scheduledAutoEndAt) return;
+    const checkAutoEnd = () => {
+      if (Date.now() >= scheduledAutoEndAt) {
+        setScheduleAutoEndNotice(
+          tr(
+            langRef.current,
+            'Rapat otomatis dimatikan setelah melewati batas maksimal (60 menit setelah jam selesai) karena ruangan masih terbuka.',
+            'Meeting was automatically closed after passing the maximum grace period (60 minutes after scheduled end time).',
+          ),
+        );
+        handleLeaveRoom();
+      }
+    };
+    const timer = window.setInterval(checkAutoEnd, 15_000);
+    return () => window.clearInterval(timer);
+  }, [joined, scheduledAutoEndAt, handleLeaveRoom]);
+
   if (!joined) {
     return (
-      <>
+      <div className="h-dvh w-full flex flex-col overflow-hidden">
+        <SiteAnnouncementOverlay
+          config={previewAnnouncementDraft ?? siteAnnouncement}
+          isPreview={Boolean(previewAnnouncementDraft)}
+          onClosePreview={() => {
+            setPreviewAnnouncementDraft(null);
+            setOpenAdminTrigger((n) => n + 1);
+          }}
+          lang={lang}
+        />
         <DomainTransitionOverlay
           config={previewTransitionMode !== 'none' ? previewTransitionDraft : domainTransition}
           previewMode={previewTransitionMode}
           onClosePreview={() => setPreviewTransitionMode('none')}
           isAdminUser={user?.email === 'ahmadghazi413@gmail.com'}
+          lang={lang}
           onOpenAdminFromBlock={() => {
             setDomainTransition((prev) => (prev ? { ...prev, enabled: false } : prev));
             setOpenAdminTrigger((n) => n + 1);
@@ -1389,6 +1681,7 @@ export default function App() {
           meetingTitle={meetingTitle}
           onMeetingTitleChange={setMeetingTitle}
           scheduledAt={scheduledAt}
+          scheduledEndAt={scheduledEndAt}
           incomingInvite={incomingInvite}
           roomError={roomError}
           onClearRoomError={() => setRoomError(null)}
@@ -1422,6 +1715,17 @@ export default function App() {
           meetingsLoading={user ? meetingsLoading : false}
           onJoinSavedMeeting={handleJoinSavedMeeting}
           onDeleteSavedMeeting={handleDeleteSavedMeeting}
+          recordings={recorder.recordings}
+          onDeleteRecording={recorder.deleteRecording}
+          autoStoppedNotice={recorder.autoStoppedNotice || scheduleAutoEndNotice}
+          onClearAutoStoppedNotice={() => {
+            recorder.clearAutoStoppedNotice();
+            setScheduleAutoEndNotice(null);
+          }}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          lang={lang}
+          onToggleLang={handleToggleLang}
           bgMode={bgMode}
           blurAmount={blurAmount}
           bgImageUrl={bgImageUrl}
@@ -1445,6 +1749,8 @@ export default function App() {
             setPreviewTransitionDraft(draft);
             setPreviewTransitionMode(mode);
           }}
+          onAnnouncementSaved={(cfg) => setSiteAnnouncement(cfg)}
+          onPreviewAnnouncement={(draft) => setPreviewAnnouncementDraft(draft)}
           openAdminTrigger={openAdminTrigger}
           onSpectateRoom={(code, passcode) => {
             stopAllMedia();
@@ -1459,26 +1765,36 @@ export default function App() {
             setJoined(true);
           }}
         />
-      </>
+      </div>
     );
   }
 
   return (
-    <>
+    <div className="h-dvh w-full flex flex-col overflow-hidden">
+      <SiteAnnouncementOverlay
+        config={previewAnnouncementDraft ?? siteAnnouncement}
+        isPreview={Boolean(previewAnnouncementDraft)}
+        onClosePreview={() => setPreviewAnnouncementDraft(null)}
+        lang={lang}
+      />
       <DomainTransitionOverlay
         config={previewTransitionMode !== 'none' ? previewTransitionDraft : domainTransition}
         previewMode={previewTransitionMode}
         onClosePreview={() => setPreviewTransitionMode('none')}
         isAdminUser={user?.email === 'ahmadghazi413@gmail.com'}
+        lang={lang}
       />
       <MeetingRoom
       roomCode={roomCode}
       meetingTitle={meetingTitle}
       scheduledAt={scheduledAt}
+      scheduledEndAt={scheduledEndAt}
+      scheduledAutoEndAt={scheduledAutoEndAt}
       roomPassword={roomPassword}
       roomHasPassword={room.roomHasPassword}
       localPeerId={peerId}
-      localName={name.trim() || 'Peserta'}
+      localName={name.trim() || (lang === 'en' ? 'Participant' : 'Peserta')}
+      lang={lang}
       localStream={localStream}
       localScreenStream={localScreenStream}
       mediaRevision={mediaRevision}
@@ -1488,6 +1804,7 @@ export default function App() {
       participants={room.participants}
       remoteStreams={room.remoteStreams}
       remoteScreenStreams={room.remoteScreenStreams}
+      peerConnectionStates={room.peerConnectionStates}
       relayedScreen={room.relayedScreen}
       screenRelayActive={screenRelayMode && Boolean(localScreenStream)}
       screenAdaptiveFps={currentFps}
@@ -1511,6 +1828,8 @@ export default function App() {
       isRecording={recorder.isRecording}
       recordingElapsedSec={recorder.elapsedSec}
       recorderError={recorder.recorderError}
+      autoStoppedNotice={recorder.autoStoppedNotice}
+      onClearAutoStoppedNotice={recorder.clearAutoStoppedNotice}
       recordings={recorder.recordings}
       onToggleCam={handleToggleCam}
       onToggleMic={handleToggleMic}
@@ -1529,10 +1848,6 @@ export default function App() {
       onStopRecording={recorder.stopRecording}
       onDeleteRecording={recorder.deleteRecording}
       onSendMessage={(text) => room.sendChatMessage(text, false)}
-      onSpeakTts={handleSpeakTts}
-      ttsLoading={ttsLoading}
-      ttsError={ttsError}
-      activeTtsNotice={activeTtsNotice}
       isSignedIn={Boolean(user)}
       hasActiveMeetingDoc={Boolean(activeMeetingId)}
       notes={notes}
@@ -1566,6 +1881,6 @@ export default function App() {
       onSelectSpeaker={setSelectedSpeakerId}
       onRefreshDevices={refreshDevices}
     />
-    </>
+    </div>
   );
 }

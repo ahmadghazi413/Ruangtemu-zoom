@@ -1,8 +1,8 @@
 import React, { useEffect, useId, useState } from 'react';
 
 export function isZiiYouBrandActive(): boolean {
-  if (typeof window === 'undefined') return false;
-  return window.location.hostname.toLowerCase().includes('ziiyou');
+  if (typeof window === 'undefined') return true;
+  return !window.location.hostname.toLowerCase().includes('rapatonline');
 }
 
 export function getActiveBrandName(): string {
@@ -15,6 +15,7 @@ interface ZiiYouLogoProps {
   size?: 'sm' | 'md' | 'lg' | 'responsive';
   forceBrand?: 'rapatonline' | 'ziiyou';
   disableTransition?: boolean;
+  forceSlideTransition?: boolean;
 }
 
 export const ZiiYouMark: React.FC<{ className?: string }> = ({ className = 'w-8 h-8' }) => {
@@ -70,8 +71,8 @@ export const ZiiWordmark: React.FC<{ size?: 'sm' | 'md' | 'lg' | 'responsive' }>
         : 'text-sm sm:text-base'
     }`}
   >
-    <span className="text-slate-900">Zii </span>
-    <span className="text-[#6D5CE7]">You!</span>
+    <span className="text-slate-900 dark:text-slate-100">Zii </span>
+    <span className="text-[#6D5CE7] dark:text-[#8B7CFF]">You!</span>
   </span>
 );
 
@@ -87,8 +88,8 @@ export const RapatWordmark: React.FC<{ size?: 'sm' | 'md' | 'lg' | 'responsive' 
         : 'text-sm sm:text-base'
     }`}
   >
-    <span className="text-slate-900">Rapat</span>
-    <span className="text-[#6D5CE7]">Online</span>
+    <span className="text-slate-900 dark:text-slate-100">Rapat</span>
+    <span className="text-[#6D5CE7] dark:text-[#8B7CFF]">Online</span>
   </span>
 );
 
@@ -98,15 +99,18 @@ export const ZiiYouLogo: React.FC<ZiiYouLogoProps> = ({
   size = 'md',
   forceBrand,
   disableTransition = false,
+  forceSlideTransition = false,
 }) => {
-  const [currentBrand, setCurrentBrand] = useState<'rapatonline' | 'ziiyou'>('rapatonline');
+  const ziiActive = isZiiYouBrandActive();
+  const shouldAnimateSlide = !forceBrand && !disableTransition && (forceSlideTransition || !ziiActive);
+  const [currentBrand, setCurrentBrand] = useState<'rapatonline' | 'ziiyou'>(() =>
+    forceSlideTransition ? 'rapatonline' : ziiActive ? 'ziiyou' : 'rapatonline',
+  );
   const [phase, setPhase] = useState<'idle' | 'exiting' | 'entering-start' | 'entering'>('idle');
 
-  // Exact transition:
-  // 1. Current logo slides to the left and disappears: Logo <--- (hilang)
-  // 2. Next logo emerges from the left and enters: (Muncul) -----> Logo
+  // Animate sliding transition RapatOnline <-> Zii You! when on legacy RapatOnline host or when explicitly requested (e.g. site notice box)
   useEffect(() => {
-    if (forceBrand || disableTransition) return;
+    if (!shouldAnimateSlide) return;
 
     let exitTimer: number | undefined;
     let enterStartTimer: number | undefined;
@@ -114,16 +118,13 @@ export const ZiiYouLogo: React.FC<ZiiYouLogoProps> = ({
     let idleTimer: number | undefined;
 
     const interval = window.setInterval(() => {
-      // Step 1: Slide out to the left and disappear (<--- hilang)
       setPhase('exiting');
 
       exitTimer = window.setTimeout(() => {
-        // Step 2: Swap brand and place it on the left ((Muncul))
         setCurrentBrand((prev) => (prev === 'rapatonline' ? 'ziiyou' : 'rapatonline'));
         setPhase('entering-start');
 
         enterStartTimer = window.setTimeout(() => {
-          // Step 3: Slide into place moving right (-----> logo)
           setPhase('entering');
 
           idleTimer = window.setTimeout(() => {
@@ -131,7 +132,7 @@ export const ZiiYouLogo: React.FC<ZiiYouLogoProps> = ({
           }, 360);
         }, 30);
       }, 320);
-    }, 4500);
+    }, 3200);
 
     return () => {
       window.clearInterval(interval);
@@ -140,7 +141,7 @@ export const ZiiYouLogo: React.FC<ZiiYouLogoProps> = ({
       if (enterTimer) window.clearTimeout(enterTimer);
       if (idleTimer) window.clearTimeout(idleTimer);
     };
-  }, [forceBrand, disableTransition]);
+  }, [shouldAnimateSlide]);
 
   // If a specific brand is forced (e.g. preview moved page)
   if (forceBrand) {
@@ -153,15 +154,21 @@ export const ZiiYouLogo: React.FC<ZiiYouLogoProps> = ({
     );
   }
 
-  // If wordmark is not requested and no transition needed
+  // Unified Zii You! identity (default across Zii You! and preview environments unless slide animation is explicitly requested)
+  if (ziiActive && !forceSlideTransition) {
+    return (
+      <div className="inline-flex items-center gap-1.5 sm:gap-2 shrink-0 select-none">
+        <ZiiYouMark className={className} />
+        {showWordmark && <ZiiWordmark size={size} />}
+      </div>
+    );
+  }
+
+  // If wordmark is not requested on legacy RapatOnline host
   if (!showWordmark) {
     return (
       <div className="inline-flex items-center shrink-0 select-none">
-        {isZiiYouBrandActive() ? (
-          <ZiiYouMark className={className} />
-        ) : (
-          <RapatOnlineMark className={className} />
-        )}
+        <RapatOnlineMark className={className} />
       </div>
     );
   }

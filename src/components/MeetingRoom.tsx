@@ -58,7 +58,6 @@ import type {
   SharedDocumentMeta,
   SharedSnapshot,
   SidePanelTab,
-  TtsVoiceName,
   VirtualBgMode,
 } from '../types';
 import { VideoTile } from './VideoTile';
@@ -67,11 +66,11 @@ import { BackgroundModal } from './BackgroundModal';
 import { AnnotationLayer } from './AnnotationLayer';
 import { SidePanel } from './SidePanel';
 import { ZiiYouLogo, getActiveBrandName } from './ZiiYouLogo';
-import { PoweredByBadge } from './PoweredByBadge';
 import { useAudioLevel } from '../hooks/useAudioLevel';
 import { isUltraLowRamDevice } from '../utils/deviceTier';
 import { formatDuration } from '../utils/audio';
-import { buildInviteUrl, formatInviteMessage, formatScheduleDateTime } from '../utils/invite';
+import { buildInviteUrl, formatInviteMessage, formatScheduleRange } from '../utils/invite';
+import { type AppLang, getDateLocale, tr } from '../utils/i18n';
 import {
   clampPresentationViewport,
   DEFAULT_PRESENTATION_VIEWPORT,
@@ -146,6 +145,8 @@ interface MeetingRoomProps {
   roomCode: string;
   meetingTitle?: string;
   scheduledAt?: number;
+  scheduledEndAt?: number;
+  scheduledAutoEndAt?: number;
   roomPassword?: string;
   roomHasPassword?: boolean;
   localPeerId: string;
@@ -159,6 +160,7 @@ interface MeetingRoomProps {
   participants: Participant[];
   remoteStreams: Map<string, MediaStream>;
   remoteScreenStreams: Map<string, MediaStream>;
+  peerConnectionStates?: Map<string, RTCIceConnectionState>;
   relayedScreen?: RelayedScreenFrame | null;
   screenRelayActive?: boolean;
   screenAdaptiveFps?: number;
@@ -186,6 +188,8 @@ interface MeetingRoomProps {
   isRecording: boolean;
   recordingElapsedSec: number;
   recorderError: string | null;
+  autoStoppedNotice?: string | null;
+  onClearAutoStoppedNotice?: () => void;
   recordings: RecordedClip[];
   onToggleCam: () => void;
   onToggleMic: () => void;
@@ -204,15 +208,6 @@ interface MeetingRoomProps {
   onStopRecording: () => void;
   onDeleteRecording: (id: string) => void;
   onSendMessage: (text: string) => void;
-  onSpeakTts: (params: {
-    text: string;
-    voiceName: TtsVoiceName;
-    mode: 'single' | 'dialogue';
-    style: string;
-  }) => Promise<void>;
-  ttsLoading: boolean;
-  ttsError: string | null;
-  activeTtsNotice: { senderName: string; text: string } | null;
   isSignedIn: boolean;
   hasActiveMeetingDoc: boolean;
   notes: MeetingNote[];
@@ -245,12 +240,15 @@ interface MeetingRoomProps {
   onSelectMic?: (deviceId: string) => void;
   onSelectSpeaker?: (deviceId: string) => void;
   onRefreshDevices?: () => Promise<void> | void;
+  lang?: AppLang;
 }
 
 export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   roomCode,
   meetingTitle,
   scheduledAt,
+  scheduledEndAt,
+  scheduledAutoEndAt,
   roomPassword,
   roomHasPassword = false,
   localPeerId,
@@ -264,6 +262,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   participants,
   remoteStreams,
   remoteScreenStreams,
+  peerConnectionStates,
   relayedScreen = null,
   handRaised = false,
   onToggleHandRaised,
@@ -285,6 +284,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   isRecording,
   recordingElapsedSec,
   recorderError,
+  autoStoppedNotice = null,
+  onClearAutoStoppedNotice,
   recordings,
   onToggleCam,
   onToggleMic,
@@ -303,10 +304,6 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   onStopRecording,
   onDeleteRecording,
   onSendMessage,
-  onSpeakTts,
-  ttsLoading,
-  ttsError,
-  activeTtsNotice,
   isSignedIn,
   hasActiveMeetingDoc,
   notes,
@@ -339,6 +336,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   onSelectMic,
   onSelectSpeaker,
   onRefreshDevices,
+  lang = 'id',
 }) => {
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [bgModalOpen, setBgModalOpen] = useState(false);
@@ -390,10 +388,10 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   const remoteScreenEntry = Array.from(remoteScreenStreams.entries())[0];
   const activeScreenStream = localScreenStream ?? remoteScreenEntry?.[1] ?? null;
   const activeScreenOwnerName = localScreenStream
-    ? `${localName} (Anda)`
+    ? `${localName} ${tr(lang, '(Anda)', '(You)')}`
     : relayedScreen
       ? relayedScreen.senderName
-      : participants.find((p) => p.id === remoteScreenEntry?.[0])?.name || 'Peserta';
+      : participants.find((p) => p.id === remoteScreenEntry?.[0])?.name || tr(lang, 'Peserta', 'Participant');
 
   const isLocalScreenSharing = Boolean(localScreenStream);
   const hasPresentation =
@@ -746,23 +744,27 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
         networkQuality: localNetworkQuality,
       },
       stream: localStream,
+      iceConnectionState: undefined as RTCIceConnectionState | undefined,
       isLocal: true,
     },
     ...remoteParticipants.map((p) => ({
       participant: p,
       stream: remoteStreams.get(p.id) ?? null,
+      iceConnectionState: peerConnectionStates?.get(p.id),
       isLocal: false,
     })),
   ];
 
   const handleCopyInvite = async () => {
-    const url = buildInviteUrl({ roomCode, title: meetingTitle, scheduledAt });
+    const url = buildInviteUrl({ roomCode, title: meetingTitle, scheduledAt, scheduledEndAt });
     const text = formatInviteMessage({
       title: meetingTitle,
       roomCode,
       scheduledAt,
+      scheduledEndAt,
       password: roomPassword,
       url,
+      lang,
     });
     try {
       await navigator.clipboard.writeText(text);
@@ -779,7 +781,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
       await onStartFullScreenShare(withAudio);
       setShareModalOpen(false);
     } catch (err) {
-      setShareError(err instanceof Error ? err.message : 'Izin berbagi layar dibatalkan.');
+      setShareError(err instanceof Error ? err.message : tr(lang, 'Izin berbagi layar dibatalkan.', 'Screen share permission cancelled.'));
     }
   };
 
@@ -789,7 +791,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
       await onCaptureScreenSnapshot();
       setShareModalOpen(false);
     } catch (err) {
-      setShareError(err instanceof Error ? err.message : 'Gagal mengambil tangkapan layar.');
+      setShareError(err instanceof Error ? err.message : tr(lang, 'Gagal mengambil tangkapan layar.', 'Failed to capture screenshot.'));
     }
   };
 
@@ -799,7 +801,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
       await onUploadSnapshotFile(file);
       setShareModalOpen(false);
     } catch (err) {
-      setShareError(err instanceof Error ? err.message : 'Gagal mengunggah gambar atau screenshot.');
+      setShareError(err instanceof Error ? err.message : tr(lang, 'Gagal mengunggah gambar atau screenshot.', 'Failed to upload image or screenshot.'));
     }
   };
 
@@ -809,7 +811,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
       await onUploadDocumentFile(file, onProgress);
       setShareModalOpen(false);
     } catch (err) {
-      setShareError(err instanceof Error ? err.message : 'Gagal memproses file dokumen (PDF/Word/PPT).');
+      setShareError(err instanceof Error ? err.message : tr(lang, 'Gagal memproses file dokumen (PDF/Word/Excel/PPT).', 'Failed to process document file (PDF/Word/Excel/PPT).'));
     }
   };
 
@@ -1005,7 +1007,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   const activeGridColsCount = visibleTiles.length;
   const gridColsClass =
     activeGridColsCount <= 1
-      ? 'grid-cols-1 max-w-4xl mx-auto'
+      ? 'grid-cols-1 max-w-5xl mx-auto'
       : activeGridColsCount === 2
         ? 'grid-cols-1 landscape:grid-cols-2 md:grid-cols-2'
         : activeGridColsCount <= 4
@@ -1016,12 +1018,14 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               ? 'grid-cols-2 landscape:grid-cols-4 md:grid-cols-3 lg:grid-cols-4'
               : 'grid-cols-2 landscape:grid-cols-5 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5';
 
+  const hasBottomNotices = Boolean(signalUnstable || recorderError || autoStoppedNotice);
+
   return (
-    <div ref={rootRef} className="h-dvh w-screen bg-[#F8FAFC] text-slate-900 flex flex-col overflow-hidden select-none">
+    <div ref={rootRef} className="flex-1 min-h-0 w-full bg-[#F8FAFC] dark:bg-[#09090B] text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden select-none">
 
 
       {/* Top Header */}
-      <header className="h-12 short-landscape:h-10 px-3 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] bg-white border-b border-slate-200 flex items-center justify-between gap-3 shrink-0 relative z-20">
+      <header className="h-12 short-landscape:h-10 px-3 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] bg-white dark:bg-zinc-950 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3 shrink-0 relative z-20">
         {/* Top-left: Zii You! Logo + Meeting Info Shield + Live Recording Chip */}
         <div className="flex items-center gap-2 min-w-0">
           <ZiiYouLogo className="w-6 h-6 short-landscape:w-5 short-landscape:h-5 shrink-0" showWordmark size="sm" />
@@ -1029,39 +1033,50 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
             <button
               type="button"
               onClick={() => setInfoOpen((v) => !v)}
-              title="Info Rapat"
-              className="h-7 px-2.5 rounded-md bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs text-slate-700 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              title={tr(lang, 'Info Rapat', 'Meeting Info')}
+              className="h-7 px-2.5 rounded-md bg-slate-100 dark:bg-zinc-900 hover:bg-slate-200 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-[#10B981]" />
               <span className="font-mono text-[11px] font-medium max-w-[140px] truncate">{roomCode}</span>
               {(roomHasPassword || Boolean(roomPassword?.trim())) && (
-                <Lock className="w-3 h-3 text-amber-500 shrink-0" aria-label="Ruangan berpassword" />
+                <Lock className="w-3 h-3 text-amber-500 shrink-0" aria-label={tr(lang, 'Ruangan berpassword', 'Password protected room')} />
               )}
             </button>
 
             {infoOpen && (
-              <div className="absolute left-0 top-9 w-76 rounded-xl bg-white border border-slate-200 p-4 shadow-xl space-y-3 z-40">
+              <div className="absolute left-0 top-9 w-76 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 p-4 shadow-xl space-y-3 z-40">
                 <div className="space-y-1.5">
-                  <p className="text-xs font-semibold text-slate-900 truncate">
-                    {meetingTitle?.trim() || `${getActiveBrandName()} Meeting`}
+                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {meetingTitle?.trim() || `${getActiveBrandName()} ${tr(lang, 'Rapat', 'Meeting')}`}
                   </p>
                   {scheduledAt && scheduledAt > 0 && (
-                    <p className="text-[11px] font-medium text-[#6D5CE7] flex items-center gap-1.5">
+                    <p className="text-[11px] font-medium text-[#6D5CE7] dark:text-[#A598FF] flex items-center gap-1.5">
                       <Calendar className="w-3 h-3 shrink-0" />
-                      <span>{formatScheduleDateTime(scheduledAt)}</span>
+                      <span>{formatScheduleRange(scheduledAt, scheduledEndAt, lang)}</span>
                     </p>
                   )}
-                  <p className="text-[11px] text-slate-500">
-                    Nama Ruangan: <span className="font-mono font-medium text-slate-800">{roomCode}</span>
+                  {scheduledAutoEndAt && scheduledAutoEndAt > 0 && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                      {tr(lang, 'Batas tutup otomatis:', 'Auto-close limit:')}{' '}
+                      <span className="font-medium tabular-nums">
+                        {new Date(scheduledAutoEndAt).toLocaleTimeString(getDateLocale(lang), {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </p>
+                  )}
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                    {tr(lang, 'Nama Ruangan:', 'Room Name:')} <span className="font-mono font-medium text-slate-800 dark:text-slate-200">{roomCode}</span>
                   </p>
-                  <p className="text-[11px] text-slate-500">
-                    Keamanan:{' '}
-                    <span className="font-medium text-slate-800">
-                      {roomHasPassword || roomPassword?.trim() ? 'Dilindungi Password' : 'Tanpa Password'}
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                    {tr(lang, 'Keamanan:', 'Security:')}{' '}
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      {roomHasPassword || roomPassword?.trim() ? tr(lang, 'Dilindungi Password', 'Password Protected') : tr(lang, 'Tanpa Password', 'No Password')}
                     </span>
                   </p>
-                  <p className="text-[11px] text-slate-500">
-                    Peserta aktif: <span className="tabular-nums font-medium text-slate-800">{allTiles.length}</span>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                    {tr(lang, 'Peserta aktif:', 'Active participants:')} <span className="tabular-nums font-medium text-slate-800 dark:text-slate-200">{allTiles.length}</span>
                   </p>
 
                 </div>
@@ -1071,7 +1086,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                   className="w-full h-8 px-3 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-xs font-medium text-white inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 >
                   {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedLink ? 'Undangan Disalin' : 'Salin Info & Link Undangan'}</span>
+                  <span>{copiedLink ? tr(lang, 'Undangan Disalin', 'Invite Copied') : tr(lang, 'Salin Info & Link Undangan', 'Copy Invite Info & Link')}</span>
                 </button>
 
 
@@ -1080,17 +1095,17 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
           </div>
 
           {isRecording && (
-            <div className="h-7 px-2.5 rounded-md bg-red-50 border border-red-200 inline-flex items-center gap-2 text-xs text-red-700">
+            <div className="h-7 px-2.5 rounded-md bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 inline-flex items-center gap-2 text-xs text-red-700 dark:text-red-300">
               <span className="w-2 h-2 rounded-full bg-[#EF4444] animate-pulse" aria-hidden="true" />
               <span className="text-[11px] font-semibold">Recording</span>
-              <span className="font-mono text-[11px] tabular-nums text-red-700">
+              <span className="font-mono text-[11px] tabular-nums text-red-700 dark:text-red-300">
                 {formatDuration(recordingElapsedSec)}
               </span>
               <button
                 type="button"
                 onClick={handleToggleRecord}
-                title="Hentikan Rekaman"
-                className="ml-0.5 text-[#EF4444] hover:text-red-700 cursor-pointer"
+                title={tr(lang, 'Hentikan Rekaman', 'Stop Recording')}
+                className="ml-0.5 text-[#EF4444] hover:text-red-700 dark:hover:text-red-300 cursor-pointer"
               >
                 <Square className="w-3 h-3 fill-current" />
               </button>
@@ -1098,8 +1113,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
           )}
 
           {connectionState !== 'connected' && (
-            <span className="text-[11px] font-medium text-amber-600 whitespace-nowrap">
-              {connectionState === 'connecting' ? 'Menghubungkan...' : 'Menghubungkan ulang...'}
+            <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap">
+              {connectionState === 'connecting' ? tr(lang, 'Menghubungkan...', 'Connecting...') : tr(lang, 'Menghubungkan ulang...', 'Reconnecting...')}
             </span>
           )}
         </div>
@@ -1108,15 +1123,15 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
         {(isLocalScreenSharing ||
           (sharedDocument && sharedDocument.senderId === localPeerId) ||
           (sharedSnapshot && sharedSnapshot.senderId === localPeerId)) && (
-          <div className="hidden md:flex items-center rounded-lg overflow-hidden border border-slate-200 shadow-sm">
+          <div className="hidden md:flex items-center rounded-lg overflow-hidden border border-slate-200 dark:border-zinc-700 shadow-sm">
             <div className="h-7 px-3 bg-[#10B981] text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap">
               <MonitorUp className="w-3.5 h-3.5" />
               <span>
                 {isLocalScreenSharing
-                  ? 'Anda sedang berbagi layar'
+                  ? tr(lang, 'Anda sedang berbagi layar', 'You are sharing your screen')
                   : sharedDocument
-                    ? `Anda membagikan ${sharedDocument.title}`
-                    : 'Anda membagikan tangkapan layar'}
+                    ? `${tr(lang, 'Anda membagikan', 'You are sharing')} ${sharedDocument.title}`
+                    : tr(lang, 'Anda membagikan tangkapan layar', 'You are sharing a screenshot')}
               </span>
             </div>
             <button
@@ -1144,17 +1159,17 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                 setPinnedPeerId(null);
                 setViewMode((v) => (v === 'gallery' ? 'speaker' : 'gallery'));
               }}
-              className="h-7 px-2.5 rounded-md bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              className="h-7 px-2.5 rounded-md bg-slate-100 dark:bg-zinc-900 hover:bg-slate-200 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
             >
               {viewMode === 'gallery' ? (
                 <>
-                  <RectangleHorizontal className="w-3.5 h-3.5 text-[#6D5CE7]" />
-                  <span>Pembicara</span>
+                  <RectangleHorizontal className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#A598FF]" />
+                  <span>{tr(lang, 'Pembicara', 'Speaker')}</span>
                 </>
               ) : (
                 <>
-                  <LayoutGrid className="w-3.5 h-3.5 text-[#6D5CE7]" />
-                  <span>Galeri</span>
+                  <LayoutGrid className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#A598FF]" />
+                  <span>{tr(lang, 'Galeri', 'Gallery')}</span>
                 </>
               )}
             </button>
@@ -1163,8 +1178,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
           <button
             type="button"
             onClick={toggleFullscreen}
-            title={isFullscreen ? 'Keluar Layar Penuh' : 'Layar Penuh'}
-            className="h-7 w-7 rounded-md bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 inline-flex items-center justify-center transition-colors cursor-pointer"
+            title={isFullscreen ? tr(lang, 'Keluar Layar Penuh', 'Exit Fullscreen') : tr(lang, 'Layar Penuh', 'Fullscreen')}
+            className="h-7 w-7 rounded-md bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/70 border border-blue-300 dark:border-blue-700 text-blue-600 dark:text-blue-400 inline-flex items-center justify-center transition-colors cursor-pointer"
           >
             {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
@@ -1173,30 +1188,14 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
 
       {/* Main Content Viewport + Side Panel */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        <main className="flex-1 min-w-0 min-h-0 px-2 sm:px-3 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] py-2 sm:py-2.5 short-landscape:py-1.5 flex flex-col gap-1.5 sm:gap-2 overflow-hidden">
-          {/* Unstable Internet Banner (camera & screen share adapt automatically in the background) */}
-          {signalUnstable && (
-            <div className="mx-auto px-3.5 py-1.5 rounded-full bg-amber-50 border border-amber-300 text-xs font-medium text-amber-800 flex items-center gap-2 max-w-xl shrink-0 shadow-xs">
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-              <span className="truncate">Internet sedang tidak stabil</span>
-            </div>
-          )}
-
-          {/* TTS spoken announcement banner */}
-          {activeTtsNotice && (
-            <div className="mx-auto px-3.5 py-1.5 rounded-lg bg-violet-50 border border-violet-200 text-xs text-slate-900 flex items-center gap-2 max-w-xl shrink-0 shadow-xs">
-              <Volume2 className="w-3.5 h-3.5 text-[#6D5CE7] shrink-0" />
-              <span className="truncate">
-                <strong>{activeTtsNotice.senderName}:</strong> {activeTtsNotice.text}
-              </span>
-            </div>
-          )}
-
-          {recorderError && (
-            <div className="mx-auto px-3.5 py-1.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 shrink-0">
-              {recorderError}
-            </div>
-          )}
+        <div className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          <main
+            className={`flex-1 min-w-0 min-h-0 px-2.5 sm:px-4 pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] ${
+              isFullscreen ? 'pt-3 sm:pt-5' : 'pt-2.5 sm:pt-4'
+            } ${
+              hasPresentation ? 'pb-1.5 sm:pb-2.5 short-landscape:pb-1' : 'pb-2 sm:pb-3 short-landscape:pb-1.5'
+            } short-landscape:pt-1.5 flex flex-col gap-1.5 sm:gap-2 overflow-hidden`}
+          >
 
           {hasPresentation ? (
             /* Adaptive Presentation Layout: Side-by-Side (Kiri-Kanan for portrait) or Top-Bottom (Atas-Bawah for landscape) */
@@ -1213,8 +1212,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       type="button"
                       disabled={safeStripPage <= 0}
                       onClick={() => setStripPage((p) => Math.max(0, p - 1))}
-                      aria-label="Halaman peserta sebelumnya"
-                      className="h-9 w-6 sm:w-7 rounded-md bg-white hover:bg-slate-100 disabled:opacity-30 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer border border-slate-200 shadow-xs"
+                      aria-label={tr(lang, 'Halaman peserta sebelumnya', 'Previous participants page')}
+                      className="h-9 w-6 sm:w-7 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 cursor-pointer border border-slate-200 dark:border-zinc-700 shadow-xs"
                     >
                       <ChevronLeft className="w-4 h-4" />
                     </button>
@@ -1234,7 +1233,9 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           mirrorSelfView={mirrorSelfView}
                           mediaRevision={tile.isLocal ? mediaRevision : 0}
                           audioOutputId={selectedSpeakerId}
+                          iceConnectionState={tile.iceConnectionState}
                           compact
+                          lang={lang}
                         />
                       </div>
                     ))}
@@ -1244,14 +1245,14 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       type="button"
                       disabled={safeStripPage >= stripTotalPages - 1}
                       onClick={() => setStripPage((p) => Math.min(stripTotalPages - 1, p + 1))}
-                      aria-label="Halaman peserta berikutnya"
-                      className="h-9 w-6 sm:w-7 rounded-md bg-white hover:bg-slate-100 disabled:opacity-30 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer border border-slate-200 shadow-xs"
+                      aria-label={tr(lang, 'Halaman peserta berikutnya', 'Next participants page')}
+                      className="h-9 w-6 sm:w-7 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 cursor-pointer border border-slate-200 dark:border-zinc-700 shadow-xs"
                     >
                       <ChevronRight className="w-4 h-4" />
                     </button>
                   )}
                   {stripTotalPages > 1 && (
-                    <span className="text-[10px] sm:text-xs text-slate-500 font-mono shrink-0 hidden sm:inline-block">
+                    <span className="text-[10px] sm:text-xs text-slate-500 dark:text-zinc-400 font-mono shrink-0 hidden sm:inline-block">
                       {safeStripPage + 1}/{stripTotalPages}
                     </span>
                   )}
@@ -1259,21 +1260,21 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               )}
 
               {/* Large Presentation Stage (fits cleanly alongside mobile portrait strip without overflowing) */}
-              <div className="flex-1 min-w-0 min-h-0 rounded-xl bg-white border border-slate-200 shadow-xs flex flex-col overflow-hidden">
-                <div className="h-9 px-2 sm:px-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
-                  <div className="text-xs text-slate-600 truncate min-w-0">
+              <div className="flex-1 min-w-0 min-h-0 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-xs flex flex-col overflow-hidden">
+                <div className="h-9 px-2 sm:px-3 bg-slate-50 dark:bg-zinc-950 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+                  <div className="text-xs text-slate-600 dark:text-zinc-300 truncate min-w-0">
                     {activeScreenStream || relayedScreen ? (
                       <span>
-                        Layar <strong className="text-slate-900">{activeScreenOwnerName}</strong>
+                        {tr(lang, 'Layar', 'Screen')} <strong className="text-slate-900 dark:text-slate-100">{activeScreenOwnerName}</strong>
                       </span>
                     ) : sharedDocument ? (
                       <span>
-                        <strong className="text-slate-900">{sharedDocument.title}</strong>
-                        <span className="text-slate-500"> · oleh {sharedDocument.senderName}</span>
+                        <strong className="text-slate-900 dark:text-slate-100">{sharedDocument.title}</strong>
+                        <span className="text-slate-500 dark:text-zinc-400"> · {tr(lang, 'oleh', 'by')} {sharedDocument.senderName}</span>
                       </span>
                     ) : (
                       <span>
-                        Tangkapan layar <strong className="text-slate-900">{sharedSnapshot?.senderName}</strong>
+                        {tr(lang, 'Tangkapan layar', 'Screenshot')} <strong className="text-slate-900 dark:text-slate-100">{sharedSnapshot?.senderName}</strong>
                         {sharedSnapshot?.title ? ` · ${sharedSnapshot.title}` : ''}
                       </span>
                     )}
@@ -1283,19 +1284,19 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                     {/* Document page navigation: strictly presenter-only controls */}
                     {sharedDocument && !activeScreenStream && !relayedScreen && (
                       isDocPresenter ? (
-                        <div className="inline-flex items-center rounded-md bg-white border border-slate-200">
+                        <div className="inline-flex items-center rounded-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700">
                           <button
                             type="button"
                             disabled={sharedDocument.currentPage <= 0}
                             onClick={() =>
                               onChangeDocumentPage(sharedDocument.id, Math.max(0, sharedDocument.currentPage - 1))
                             }
-                            title="Halaman sebelumnya"
-                            className="h-6 w-6 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+                            title={tr(lang, 'Halaman sebelumnya', 'Previous page')}
+                            className="h-6 w-6 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
                           >
                             <ChevronLeft className="w-3.5 h-3.5" />
                           </button>
-                          <span className="px-1.5 text-[11px] font-medium text-slate-800 tabular-nums whitespace-nowrap">
+                          <span className="px-1.5 text-[11px] font-medium text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
                             {sharedDocument.currentPage + 1} / {sharedDocument.totalPages}
                           </span>
                           <button
@@ -1307,49 +1308,49 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                                 Math.min(sharedDocument.totalPages - 1, sharedDocument.currentPage + 1),
                               )
                             }
-                            title="Halaman berikutnya"
-                            className="h-6 w-6 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+                            title={tr(lang, 'Halaman berikutnya', 'Next page')}
+                            className="h-6 w-6 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
                           >
                             <ChevronRight className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       ) : (
                         <span
-                          title="Hanya penyaji yang dapat memindahkan halaman"
-                          className="h-6 px-2 inline-flex items-center rounded-md bg-white border border-slate-200 text-[11px] font-medium text-slate-600 tabular-nums whitespace-nowrap"
+                          title={tr(lang, 'Hanya penyaji yang dapat memindahkan halaman', 'Only the presenter can change pages')}
+                          className="h-6 px-2 inline-flex items-center rounded-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-600 dark:text-zinc-300 tabular-nums whitespace-nowrap"
                         >
-                          Hal. {sharedDocument.currentPage + 1} / {sharedDocument.totalPages}
+                          {tr(lang, 'Hal.', 'Pg.')} {sharedDocument.currentPage + 1} / {sharedDocument.totalPages}
                         </span>
                       )
                     )}
 
                     {/* Zoom & Pan controls: presenter syncs to room, non-presenter affects own screen only */}
                     <div
-                      className="inline-flex items-center rounded-md bg-white border border-slate-200"
+                      className="inline-flex items-center rounded-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700"
                       title={
                         isPresenter
-                          ? 'Zoom & geser tampil untuk semua peserta'
-                          : 'Zoom & geser hanya tampil di layar Anda sendiri'
+                          ? tr(lang, 'Zoom & geser tampil untuk semua peserta', 'Zoom & pan syncs for all participants')
+                          : tr(lang, 'Zoom & geser hanya tampil di layar Anda sendiri', 'Zoom & pan applies to your screen only')
                       }
                     >
                       <button
                         type="button"
                         disabled={displayedViewport.scale <= 1.001}
                         onClick={() => handleZoomStep(-0.25)}
-                        title="Perkecil tampilan"
-                        className="h-6 w-6 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+                        title={tr(lang, 'Perkecil tampilan', 'Zoom out')}
+                        className="h-6 w-6 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
                       >
                         <ZoomOut className="w-3.5 h-3.5" />
                       </button>
-                      <span className="px-1.5 text-[11px] font-medium text-slate-800 tabular-nums whitespace-nowrap">
+                      <span className="px-1.5 text-[11px] font-medium text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
                         {Math.round(displayedViewport.scale * 100)}%
                       </span>
                       <button
                         type="button"
                         disabled={displayedViewport.scale >= 3}
                         onClick={() => handleZoomStep(0.25)}
-                        title="Perbesar tampilan"
-                        className="h-6 w-6 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+                        title={tr(lang, 'Perbesar tampilan', 'Zoom in')}
+                        className="h-6 w-6 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
                       >
                         <ZoomIn className="w-3.5 h-3.5" />
                       </button>
@@ -1363,22 +1364,22 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                             return next;
                           });
                         }}
-                        title="Geser area tampilan"
-                        className={`h-6 px-1.5 inline-flex items-center gap-1 text-[11px] font-medium border-l border-slate-200 transition-colors disabled:opacity-35 whitespace-nowrap cursor-pointer ${
+                        title={tr(lang, 'Geser area tampilan', 'Pan view')}
+                        className={`h-6 px-1.5 inline-flex items-center gap-1 text-[11px] font-medium border-l border-slate-200 dark:border-zinc-700 transition-colors disabled:opacity-35 whitespace-nowrap cursor-pointer ${
                           panMode && displayedViewport.scale > 1.001
                             ? 'bg-[#6D5CE7] text-white'
-                            : 'text-slate-700 hover:bg-slate-100'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800'
                         }`}
                       >
                         <Hand className="w-3 h-3" />
-                        <span className="hidden md:inline">Geser</span>
+                        <span className="hidden md:inline">{tr(lang, 'Geser', 'Pan')}</span>
                       </button>
                       {(displayedViewport.scale > 1.001 || (!isPresenter && viewerViewport !== null)) && (
                         <button
                           type="button"
                           onClick={handleZoomReset}
-                          title="Reset zoom"
-                          className="h-6 px-1.5 inline-flex items-center gap-1 text-[11px] text-slate-600 hover:bg-slate-100 border-l border-slate-200 whitespace-nowrap cursor-pointer"
+                          title={tr(lang, 'Reset zoom', 'Reset zoom')}
+                          className="h-6 px-1.5 inline-flex items-center gap-1 text-[11px] text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 border-l border-slate-200 dark:border-zinc-700 whitespace-nowrap cursor-pointer"
                         >
                           <RotateCcw className="w-3 h-3" />
                         </button>
@@ -1399,20 +1400,20 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       }}
                       title={
                         effectiveLayout === 'side-by-side'
-                          ? 'Ubah ke posisi Atas-Bawah'
-                          : 'Ubah ke posisi Kiri-Kanan'
+                          ? tr(lang, 'Ubah ke posisi Atas-Bawah', 'Switch to Top-Bottom')
+                          : tr(lang, 'Ubah ke posisi Kiri-Kanan', 'Switch to Side-by-Side')
                       }
-                      className="h-6 px-2 rounded-md bg-white hover:bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-700 inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+                      className="h-6 px-2 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
                     >
                       {effectiveLayout === 'side-by-side' ? (
                         <>
                           <Rows2 className="w-3 h-3" />
-                          <span className="hidden sm:inline">Atas-Bawah</span>
+                          <span className="hidden sm:inline">{tr(lang, 'Atas-Bawah', 'Top-Bottom')}</span>
                         </>
                       ) : (
                         <>
                           <Columns2 className="w-3 h-3" />
-                          <span className="hidden sm:inline">Kiri-Kanan</span>
+                          <span className="hidden sm:inline">{tr(lang, 'Kiri-Kanan', 'Side-by-Side')}</span>
                         </>
                       )}
                     </button>
@@ -1427,16 +1428,16 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           return next;
                         })
                       }
-                      title="Coret-coret di atas tampilan ini"
+                      title={tr(lang, 'Coret-coret di atas tampilan ini', 'Annotate on this presentation')}
                       className={`h-6 px-2.5 rounded-md text-[11px] font-medium inline-flex items-center gap-1 border transition-colors whitespace-nowrap cursor-pointer ${
                         annotateOpen
                           ? 'bg-[#6D5CE7] border-[#6D5CE7] text-white'
-                          : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
+                          : 'bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-slate-200'
                       }`}
                     >
                       <Pencil className="w-3 h-3" />
-                      <span className="hidden sm:inline">{annotateOpen ? 'Tutup Coret' : 'Coret-coret'}</span>
-                      <span className="sm:hidden">Coret</span>
+                      <span className="hidden sm:inline">{annotateOpen ? tr(lang, 'Tutup Coret', 'Close Draw') : tr(lang, 'Coret-coret', 'Annotate')}</span>
+                      <span className="sm:hidden">{tr(lang, 'Coret', 'Draw')}</span>
                     </button>
 
                     {sharedSnapshot && !activeScreenStream && !relayedScreen && !sharedDocument && (
@@ -1444,10 +1445,10 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                         <a
                           href={sharedSnapshot.dataUrl}
                           download={`tangkapan-${roomCode}.jpg`}
-                          className="h-6 px-2 rounded-md bg-white hover:bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-700 inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                          className="h-6 px-2 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                         >
                           <Download className="w-3 h-3" />
-                          <span className="hidden sm:inline">Simpan</span>
+                          <span className="hidden sm:inline">{tr(lang, 'Simpan', 'Save')}</span>
                         </a>
                         <button
                           type="button"
@@ -1483,15 +1484,15 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
 
                 {/* Live Annotation Toolbar */}
                 {annotateOpen && (
-                  <div className="px-2.5 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 overflow-x-auto shrink-0">
+                  <div className="px-2.5 py-1.5 bg-slate-50 dark:bg-zinc-950 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-2 overflow-x-auto shrink-0">
                     <div className="flex items-center gap-1 shrink-0">
                       {(
                         [
-                          { id: 'pen', label: 'Pena', icon: Pencil },
-                          { id: 'highlighter', label: 'Stabilo', icon: Highlighter },
-                          { id: 'arrow', label: 'Panah', icon: ArrowUpRight },
-                          { id: 'rect', label: 'Kotak', icon: Square },
-                          { id: 'eraser', label: 'Hapus', icon: Eraser },
+                          { id: 'pen', label: tr(lang, 'Pena', 'Pen'), icon: Pencil },
+                          { id: 'highlighter', label: tr(lang, 'Stabilo', 'Highlighter'), icon: Highlighter },
+                          { id: 'arrow', label: tr(lang, 'Panah', 'Arrow'), icon: ArrowUpRight },
+                          { id: 'rect', label: tr(lang, 'Kotak', 'Box'), icon: Square },
+                          { id: 'eraser', label: tr(lang, 'Hapus', 'Eraser'), icon: Eraser },
                         ] as const
                       ).map((item) => {
                         const Icon = item.icon;
@@ -1504,7 +1505,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                             className={`h-7 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap ${
                               active
                                 ? 'bg-[#6D5CE7] border-[#6D5CE7] text-white'
-                                : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
+                                : 'bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-slate-200'
                             }`}
                           >
                             <Icon className="w-3.5 h-3.5" />
@@ -1519,7 +1520,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                         <button
                           key={c}
                           type="button"
-                          aria-label={`Warna ${c}`}
+                          aria-label={`${tr(lang, 'Warna', 'Color')} ${c}`}
                           onClick={() => {
                             setAnnotateColor(c);
                             if (annotateTool === 'eraser') setAnnotateTool('pen');
@@ -1527,17 +1528,17 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           className={`w-5 h-5 rounded-full border transition-transform cursor-pointer ${
                             annotateColor === c && annotateTool !== 'eraser'
                               ? 'border-white scale-115 ring-2 ring-[#6D5CE7]'
-                              : 'border-slate-300'
+                              : 'border-slate-300 dark:border-zinc-600'
                           }`}
                           style={{ backgroundColor: c }}
                         />
                       ))}
 
-                      <div className="w-px h-4 bg-slate-300 mx-0.5" />
+                      <div className="w-px h-4 bg-slate-300 dark:bg-zinc-700 mx-0.5" />
 
                       {!isPresenter && (
-                        <span className="hidden lg:inline text-[10px] font-medium text-slate-500 whitespace-nowrap mr-1">
-                          Hanya di layar Anda
+                        <span className="hidden lg:inline text-[10px] font-medium text-slate-500 dark:text-zinc-400 whitespace-nowrap mr-1">
+                          {tr(lang, 'Hanya di layar Anda', 'Visible only on your screen')}
                         </span>
                       )}
 
@@ -1545,8 +1546,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                         type="button"
                         disabled={editableScopedAnnotations.length === 0}
                         onClick={handleUndoMyStroke}
-                        title="Undo coretan terakhir"
-                        className="h-7 px-2 rounded-md bg-white hover:bg-slate-100 border border-slate-200 disabled:opacity-35 text-[11px] text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        title={tr(lang, 'Undo coretan terakhir', 'Undo last stroke')}
+                        className="h-7 px-2 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 disabled:opacity-35 text-[11px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                       >
                         <Undo2 className="w-3.5 h-3.5" />
                         <span className="hidden sm:inline">Undo</span>
@@ -1556,11 +1557,11 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                         type="button"
                         disabled={editableScopedAnnotations.length === 0 || !activeScopeKey}
                         onClick={() => activeScopeKey && handleStageClearAnnotations(activeScopeKey)}
-                        title="Bersihkan semua coretan"
-                        className="h-7 px-2 rounded-md bg-white hover:bg-red-50 border border-slate-200 disabled:opacity-35 text-[11px] text-red-600 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        title={tr(lang, 'Bersihkan semua coretan', 'Clear all annotations')}
+                        className="h-7 px-2 rounded-md bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/60 border border-slate-200 dark:border-zinc-700 disabled:opacity-35 text-[11px] text-red-600 dark:text-red-400 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">Bersihkan</span>
+                        <span className="hidden sm:inline">{tr(lang, 'Bersihkan', 'Clear')}</span>
                       </button>
                     </div>
                   </div>
@@ -1605,14 +1606,14 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           />
                           {!screenVideoReady && (
                             <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50 text-xs text-neutral-300">
-                              Memuat tampilan layar...
+                              {tr(lang, 'Memuat tampilan layar...', 'Loading shared screen...')}
                             </div>
                           )}
                         </>
                       ) : relayedScreen ? (
                         <img
                           src={relayedScreen.dataUrl}
-                          alt={`Layar ${relayedScreen.senderName}`}
+                          alt={`${tr(lang, 'Layar', 'Screen')} ${relayedScreen.senderName}`}
                           draggable={false}
                           className="w-full h-full object-contain block pointer-events-none select-none"
                         />
@@ -1620,7 +1621,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                         <img
                           key={activeDocPageUrl}
                           src={activeDocPageUrl}
-                          alt={`${sharedDocument?.title || 'Dokumen'} halaman ${(sharedDocument?.currentPage ?? 0) + 1}`}
+                          alt={`${sharedDocument?.title || tr(lang, 'Dokumen', 'Document')} ${tr(lang, 'halaman', 'page')} ${(sharedDocument?.currentPage ?? 0) + 1}`}
                           draggable={false}
                           className="w-full h-full object-contain block rounded bg-white pointer-events-none"
                         />
@@ -1628,7 +1629,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                         sharedSnapshot && (
                           <img
                             src={sharedSnapshot.dataUrl}
-                            alt={sharedSnapshot.title || 'Tangkapan layar bersama'}
+                            alt={sharedSnapshot.title || tr(lang, 'Tangkapan layar bersama', 'Shared screenshot')}
                             referrerPolicy="no-referrer"
                             draggable={false}
                             onLoad={(e) => {
@@ -1672,20 +1673,20 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                         type="button"
                         disabled={safeStripPage <= 0}
                         onClick={() => setStripPage((p) => Math.max(0, p - 1))}
-                        aria-label="Peserta atas"
-                        className="h-6 flex-1 rounded-md bg-white hover:bg-slate-100 disabled:opacity-30 text-slate-700 flex items-center justify-center cursor-pointer border border-slate-200 mr-1 shadow-xs"
+                        aria-label={tr(lang, 'Peserta atas', 'Previous participants')}
+                        className="h-6 flex-1 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer border border-slate-200 dark:border-zinc-700 mr-1 shadow-xs"
                       >
                         <ChevronUp className="w-3.5 h-3.5" />
                       </button>
-                      <span className="text-[10px] text-slate-500 font-mono px-1">
+                      <span className="text-[10px] text-slate-500 dark:text-zinc-400 font-mono px-1">
                         {safeStripPage + 1}/{stripTotalPages}
                       </span>
                       <button
                         type="button"
                         disabled={safeStripPage >= stripTotalPages - 1}
                         onClick={() => setStripPage((p) => Math.min(stripTotalPages - 1, p + 1))}
-                        aria-label="Peserta bawah"
-                        className="h-6 flex-1 rounded-md bg-white hover:bg-slate-100 disabled:opacity-30 text-slate-700 flex items-center justify-center cursor-pointer border border-slate-200 ml-1 shadow-xs"
+                        aria-label={tr(lang, 'Peserta bawah', 'Next participants')}
+                        className="h-6 flex-1 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer border border-slate-200 dark:border-zinc-700 ml-1 shadow-xs"
                       >
                         <ChevronDown className="w-3.5 h-3.5" />
                       </button>
@@ -1708,6 +1709,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           mediaRevision={tile.isLocal ? mediaRevision : 0}
                           audioOutputId={selectedSpeakerId}
                           compact
+                          lang={lang}
                         />
                       </div>
                     ))}
@@ -1725,8 +1727,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       type="button"
                       disabled={safeRemainingPage <= 0}
                       onClick={() => setStripPage((p) => Math.max(0, p - 1))}
-                      aria-label="Peserta sebelumnya"
-                      className="h-10 w-6 sm:w-7 rounded-md bg-white hover:bg-slate-100 disabled:opacity-30 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer border border-slate-200 shadow-xs"
+                      aria-label={tr(lang, 'Peserta sebelumnya', 'Previous participants')}
+                      className="h-10 w-6 sm:w-7 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 cursor-pointer border border-slate-200 dark:border-zinc-700 shadow-xs"
                     >
                       <ChevronLeft className="w-4 h-4" />
                     </button>
@@ -1747,8 +1749,10 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           forcedAspect={tile.isLocal && isPcDevice ? cameraAspect : undefined}
                           mediaRevision={tile.isLocal ? mediaRevision : 0}
                           audioOutputId={selectedSpeakerId}
+                          iceConnectionState={tile.iceConnectionState}
                           onTogglePin={() => setPinnedPeerId(tile.participant.id)}
                           compact
+                          lang={lang}
                         />
                       </div>
                     ))}
@@ -1758,14 +1762,14 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       type="button"
                       disabled={safeRemainingPage >= remainingTotalPages - 1}
                       onClick={() => setStripPage((p) => Math.min(remainingTotalPages - 1, p + 1))}
-                      aria-label="Peserta berikutnya"
-                      className="h-10 w-6 sm:w-7 rounded-md bg-white hover:bg-slate-100 disabled:opacity-30 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer border border-slate-200 shadow-xs"
+                      aria-label={tr(lang, 'Peserta berikutnya', 'Next participants')}
+                      className="h-10 w-6 sm:w-7 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 cursor-pointer border border-slate-200 dark:border-zinc-700 shadow-xs"
                     >
                       <ChevronRight className="w-4 h-4" />
                     </button>
                   )}
                   {remainingTotalPages > 1 && (
-                    <span className="text-[10px] sm:text-xs text-slate-500 font-mono shrink-0 hidden sm:inline-block">
+                    <span className="text-[10px] sm:text-xs text-slate-500 dark:text-zinc-400 font-mono shrink-0 hidden sm:inline-block">
                       {safeRemainingPage + 1}/{remainingTotalPages}
                     </span>
                   )}
@@ -1786,59 +1790,114 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                   forcedAspect={speakerFeaturedTile.isLocal && isPcDevice ? cameraAspect : undefined}
                   mediaRevision={speakerFeaturedTile.isLocal ? mediaRevision : 0}
                   audioOutputId={selectedSpeakerId}
+                  iceConnectionState={speakerFeaturedTile.iceConnectionState}
                   pinned={Boolean(pinnedPeerId)}
                   onTogglePin={pinnedPeerId ? () => setPinnedPeerId(null) : undefined}
+                  raiseNameTag
+                  lang={lang}
                 />
               </div>
             </div>
           ) : (
             /* Gallery Grid with Pagination */
             <div className="flex-1 min-h-0 w-full flex flex-col gap-2">
+              <div className={`flex-1 min-h-0 w-full grid gap-2.5 auto-rows-fr ${gridColsClass}`}>
+                {visibleTiles.map((tile, idx) => {
+                  const isBottomRow =
+                    activeGridColsCount <= 2
+                      ? activeGridColsCount === 1 || idx === 1
+                      : activeGridColsCount <= 4
+                        ? idx >= 2
+                        : idx >= Math.floor(activeGridColsCount / 2);
+                  return (
+                    <VideoTile
+                      key={tile.participant.id}
+                      name={tile.participant.name}
+                      stream={tile.stream}
+                      camOn={tile.participant.camOn}
+                      micOn={tile.participant.micOn}
+                      screenSharing={tile.participant.screenSharing}
+                      handRaised={Boolean(tile.participant.handRaised)}
+                      networkQuality={tile.participant.networkQuality}
+                      isLocal={tile.isLocal}
+                      mirrorSelfView={mirrorSelfView}
+                      forcedAspect={tile.isLocal && isPcDevice ? cameraAspect : undefined}
+                      mediaRevision={tile.isLocal ? mediaRevision : 0}
+                      audioOutputId={selectedSpeakerId}
+                      iceConnectionState={tile.iceConnectionState}
+                      raiseNameTag={isBottomRow}
+                      lang={lang}
+                      onTogglePin={
+                        allTiles.length > 1 ? () => setPinnedPeerId(tile.participant.id) : undefined
+                      }
+                    />
+                  );
+                })}
+              </div>
               {totalPages > 1 && (
-                <div className="flex items-center justify-center gap-3 shrink-0 py-1.5 bg-white rounded-lg border border-slate-200 px-3 shadow-xs">
+                <div
+                  className={`flex items-center justify-center gap-3 shrink-0 py-1.5 bg-white dark:bg-zinc-900 rounded-lg border border-slate-200 dark:border-zinc-800 px-3 shadow-xs ${
+                    !hasBottomNotices ? 'mb-[76px] sm:mb-[92px] short-landscape:mb-10' : ''
+                  }`}
+                >
                   <button
                     type="button"
                     disabled={safePage <= 0}
                     onClick={() => setGridPage((p) => Math.max(0, p - 1))}
-                    className="h-6 px-2.5 rounded bg-slate-100 hover:bg-slate-200 disabled:opacity-35 text-xs font-medium text-slate-700 cursor-pointer"
+                    className="h-6 px-2.5 rounded bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-35 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
                   >
-                    ‹ Sebelumnya
+                    ‹ {tr(lang, 'Sebelumnya', 'Previous')}
                   </button>
-                  <span className="text-xs text-slate-600 tabular-nums font-medium">
-                    Halaman {safePage + 1} dari {totalPages} ({allTiles.length} peserta)
+                  <span className="text-xs text-slate-600 dark:text-zinc-300 tabular-nums font-medium">
+                    {tr(lang, 'Halaman', 'Page')} {safePage + 1} {tr(lang, 'dari', 'of')} {totalPages} ({allTiles.length} {tr(lang, 'peserta', 'participants')})
                   </span>
                   <button
                     type="button"
                     disabled={safePage >= totalPages - 1}
                     onClick={() => setGridPage((p) => Math.min(totalPages - 1, p + 1))}
-                    className="h-6 px-2.5 rounded bg-slate-100 hover:bg-slate-200 disabled:opacity-35 text-xs font-medium text-slate-700 cursor-pointer"
+                    className="h-6 px-2.5 rounded bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-35 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
                   >
-                    Berikutnya ›
+                    {tr(lang, 'Berikutnya', 'Next')} ›
                   </button>
                 </div>
               )}
-              <div className={`flex-1 min-h-0 w-full grid gap-2.5 auto-rows-fr ${gridColsClass}`}>
-                {visibleTiles.map((tile) => (
-                  <VideoTile
-                    key={tile.participant.id}
-                    name={tile.participant.name}
-                    stream={tile.stream}
-                    camOn={tile.participant.camOn}
-                    micOn={tile.participant.micOn}
-                    screenSharing={tile.participant.screenSharing}
-                    handRaised={Boolean(tile.participant.handRaised)}
-                    networkQuality={tile.participant.networkQuality}
-                    isLocal={tile.isLocal}
-                    mirrorSelfView={mirrorSelfView}
-                    forcedAspect={tile.isLocal && isPcDevice ? cameraAspect : undefined}
-                    mediaRevision={tile.isLocal ? mediaRevision : 0}
-                    audioOutputId={selectedSpeakerId}
-                    onTogglePin={
-                      allTiles.length > 1 ? () => setPinnedPeerId(tile.participant.id) : undefined
-                    }
-                  />
-                ))}
-              </div>
+            </div>
+          )}
+
+          {/* Status & Notice Banners positioned cleanly below the camera screen */}
+          {hasBottomNotices && (
+            <div
+              className={`shrink-0 flex flex-col items-center gap-1.5 pt-0.5 ${
+                !hasPresentation ? 'pb-[78px] sm:pb-[92px] short-landscape:pb-11' : ''
+              }`}
+            >
+              {signalUnstable && (
+                <div className="mx-auto px-3.5 py-1.5 rounded-full bg-amber-50 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-800 text-xs font-medium text-amber-800 dark:text-amber-300 flex items-center gap-2 max-w-xl shrink-0 shadow-xs">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span className="truncate">{tr(lang, 'Internet sedang tidak stabil', 'Internet connection is unstable')}</span>
+                </div>
+              )}
+
+              {autoStoppedNotice && (
+                <div className="mx-auto px-3.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2 max-w-xl shrink-0 shadow-xs">
+                  <span className="truncate">{autoStoppedNotice}</span>
+                  {onClearAutoStoppedNotice && (
+                    <button
+                      type="button"
+                      onClick={onClearAutoStoppedNotice}
+                      className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:underline shrink-0 cursor-pointer"
+                    >
+                      {tr(lang, 'Tutup', 'Close')}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {recorderError && (
+                <div className="mx-auto px-3.5 py-1.5 rounded-lg bg-red-50 dark:bg-red-950/70 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300 shrink-0">
+                  {recorderError}
+                </div>
+              )}
             </div>
           )}
 
@@ -1852,45 +1911,15 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               />
             ))}
           </div>
-        </main>
+          </main>
 
-        <SidePanel
-          activeTab={sideTab}
-          onClose={() => setSideTab('none')}
-          onSelectTab={setSideTab}
-          roomCode={roomCode}
-          meetingTitle={meetingTitle}
-          scheduledAt={scheduledAt}
-          roomPassword={roomPassword}
-          participants={allTiles.map((t) => t.participant)}
-          localPeerId={localPeerId}
-          messages={messages}
-          onSendMessage={onSendMessage}
-          onSpeakTts={onSpeakTts}
-          ttsLoading={ttsLoading}
-          ttsError={ttsError}
-          recordings={recordings}
-          onDeleteRecording={onDeleteRecording}
-          isSignedIn={isSignedIn}
-          hasActiveMeetingDoc={hasActiveMeetingDoc}
-          notes={notes}
-          notesLoading={notesLoading}
-          onAddNote={onAddNote}
-          onDeleteNote={onDeleteNote}
-          onSignIn={onSignIn}
-        />
-      </div>
-
-      {/* Floating IG-style Pill Dock Control Bar */}
-      <div className="relative px-2 sm:px-3 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] pt-0.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] short-landscape:pb-1.5 flex justify-center items-center shrink-0 pointer-events-none">
-        <div className="absolute left-3 sm:left-4 bottom-3 hidden md:flex items-center pointer-events-auto">
-          <PoweredByBadge compact />
-        </div>
-        <footer
-          className={`pointer-events-auto max-w-[calc(100vw-1rem)] rounded-full ${
-            ultraLowRam ? 'bg-white' : 'bg-white/95 backdrop-blur-md'
-          } border-[1.5px] border-slate-400/75 ring-1 ring-slate-300/60 shadow-[0_12px_32px_rgba(15,23,42,0.14)] px-2 sm:px-3 py-1.5 short-landscape:py-1 flex items-center gap-0.5 sm:gap-1 overflow-x-auto touch-pan-x`}
-        >
+          {/* Floating IG-style Pill Dock overlaid inside the stage frame */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-5 sm:bottom-7 short-landscape:bottom-2 z-30 px-2 sm:px-4 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] flex justify-center items-center">
+            <footer
+              className={`pointer-events-auto max-w-[calc(100%-1rem)] rounded-full ${
+                ultraLowRam ? 'bg-white dark:bg-zinc-900' : 'bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md'
+              } border-[1.5px] border-slate-400/75 dark:border-zinc-700 ring-1 ring-slate-300/60 dark:ring-zinc-800/80 shadow-[0_12px_32px_rgba(15,23,42,0.14)] px-2 sm:px-3 py-1.5 short-landscape:py-1 flex items-center gap-0.5 sm:gap-1 overflow-x-auto touch-pan-x`}
+            >
           {/* Left: Audio & Video */}
           <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
             <div className="inline-flex items-center shrink-0">
@@ -1898,12 +1927,12 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                 type="button"
                 onClick={onToggleMic}
                 className={`min-w-[54px] sm:min-w-[62px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 pl-2.5 pr-1.5 rounded-l-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                  micOn ? 'hover:bg-slate-100' : 'bg-red-50 hover:bg-red-100'
+                  micOn ? 'hover:bg-slate-100 dark:hover:bg-zinc-800' : 'bg-red-50 dark:bg-red-950/60 hover:bg-red-100 dark:hover:bg-red-950/80'
                 }`}
               >
                 <div className="flex items-center gap-1">
                   {micOn ? (
-                    <Mic className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-slate-700" />
+                    <Mic className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-slate-700 dark:text-slate-200" />
                   ) : (
                     <MicOff className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-[#EF4444]" />
                   )}
@@ -1912,8 +1941,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                     aria-hidden="true"
                     className={`w-[5px] h-[18px] short-landscape:h-4 rounded-full overflow-hidden flex items-end p-[0.5px] border transition-colors ${
                       micOn
-                        ? 'bg-slate-200/90 border-slate-300/70'
-                        : 'bg-red-100/80 border-red-200/80 opacity-50'
+                        ? 'bg-slate-200/90 dark:bg-zinc-800 border-slate-300/70 dark:border-zinc-700'
+                        : 'bg-red-100/80 dark:bg-red-950/70 border-red-200/80 dark:border-red-900 opacity-50'
                     }`}
                   >
                     <div
@@ -1926,7 +1955,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                     />
                   </div>
                 </div>
-                <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap ${micOn ? 'text-slate-600' : 'text-[#EF4444] font-medium'}`}>
+                <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap ${micOn ? 'text-slate-600 dark:text-zinc-300' : 'text-[#EF4444] font-medium'}`}>
                   {micOn ? 'Mute' : 'Unmute'}
                 </span>
               </button>
@@ -1935,15 +1964,15 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                 ref={audioCaretBtnRef}
                 type="button"
                 onClick={handleToggleAudioMenu}
-                aria-label="Pilih mikrofon dan speaker"
+                aria-label={tr(lang, 'Pilih mikrofon dan speaker', 'Select microphone and speaker')}
                 aria-expanded={audioMenuOpen}
-                title="Pilih Mikrofon & Speaker"
+                title={tr(lang, 'Pilih Mikrofon & Speaker', 'Select Microphone & Speaker')}
                 className={`h-12 sm:h-[52px] short-landscape:h-8 w-5 sm:w-6 rounded-r-full flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
                   audioMenuOpen
-                    ? 'bg-violet-100 text-[#6D5CE7]'
+                    ? 'bg-violet-100 dark:bg-violet-950/70 text-[#6D5CE7] dark:text-[#A598FF]'
                     : micOn
-                      ? 'hover:bg-slate-100 text-slate-500 hover:text-slate-800'
-                      : 'bg-red-50 hover:bg-red-100 text-[#EF4444]'
+                      ? 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-slate-200'
+                      : 'bg-red-50 dark:bg-red-950/60 hover:bg-red-100 dark:hover:bg-red-950/80 text-[#EF4444]'
                 }`}
               >
                 <ChevronUp
@@ -1958,15 +1987,15 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               type="button"
               onClick={onToggleCam}
               className={`min-w-[60px] sm:min-w-[70px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 px-2.5 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                camOn ? 'hover:bg-slate-100' : 'bg-red-50 hover:bg-red-100'
+                camOn ? 'hover:bg-slate-100 dark:hover:bg-zinc-800' : 'bg-red-50 dark:bg-red-950/60 hover:bg-red-100 dark:hover:bg-red-950/80'
               }`}
             >
               {camOn ? (
-                <Video className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-slate-700" />
+                <Video className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-slate-700 dark:text-slate-200" />
               ) : (
                 <VideoOff className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-[#EF4444]" />
               )}
-              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap ${camOn ? 'text-slate-600' : 'text-[#EF4444] font-medium'}`}>
+              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap ${camOn ? 'text-slate-600 dark:text-zinc-300' : 'text-[#EF4444] font-medium'}`}>
                 {camOn ? 'Stop Video' : 'Start Video'}
               </span>
             </button>
@@ -1974,27 +2003,27 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
             <button
               type="button"
               onClick={() => setBgModalOpen(true)}
-              title="Ubah latar belakang video"
+              title={tr(lang, 'Ubah latar belakang video', 'Change video background')}
               className={`min-w-[50px] sm:min-w-[58px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 px-2.5 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                bgMode !== 'none' ? 'bg-violet-100/90 hover:bg-violet-100' : 'hover:bg-slate-100'
+                bgMode !== 'none' ? 'bg-violet-100/90 dark:bg-violet-950/70 hover:bg-violet-100 dark:hover:bg-violet-950' : 'hover:bg-slate-100 dark:hover:bg-zinc-800'
               }`}
             >
               <Sparkles
                 className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${
-                  bgMode !== 'none' ? 'text-[#6D5CE7]' : 'text-slate-700'
+                  bgMode !== 'none' ? 'text-[#6D5CE7] dark:text-[#A598FF]' : 'text-slate-700 dark:text-slate-200'
                 }`}
               />
               <span
                 className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap ${
-                  bgMode !== 'none' ? 'text-[#6D5CE7] font-medium' : 'text-slate-600'
+                  bgMode !== 'none' ? 'text-[#6D5CE7] dark:text-[#A598FF] font-medium' : 'text-slate-600 dark:text-zinc-300'
                 }`}
               >
-                Latar
+                {tr(lang, 'Latar', 'Bg')}
               </span>
             </button>
           </div>
 
-          <div className="w-px h-7 short-landscape:h-5 bg-slate-200/80 mx-0.5 sm:mx-1 shrink-0" aria-hidden="true" />
+          <div className="w-px h-7 short-landscape:h-5 bg-slate-200/80 dark:bg-zinc-700/80 mx-0.5 sm:mx-1 shrink-0" aria-hidden="true" />
 
           {/* Center: Participants, Chat, Green Share Screen, Record, Notes, Recordings */}
           <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
@@ -2002,17 +2031,17 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               type="button"
               onClick={() => toggleSideTab('participants')}
               className={`relative min-w-[54px] sm:min-w-[62px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 px-2.5 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                sideTab === 'participants' ? 'bg-violet-100/90 text-[#6D5CE7]' : 'hover:bg-slate-100 text-slate-700'
+                sideTab === 'participants' ? 'bg-violet-100/90 dark:bg-violet-950/70 text-[#6D5CE7] dark:text-[#A598FF]' : 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-200'
               }`}
             >
               <div className="relative">
-                <Users className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${sideTab === 'participants' ? 'text-[#6D5CE7]' : 'text-slate-700'}`} />
-                <span className="absolute -top-1.5 -right-2.5 short-landscape:static short-landscape:ml-1 text-[10px] font-semibold tabular-nums text-[#6D5CE7]">
+                <Users className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${sideTab === 'participants' ? 'text-[#6D5CE7] dark:text-[#A598FF]' : 'text-slate-700 dark:text-slate-200'}`} />
+                <span className="absolute -top-1.5 -right-2.5 short-landscape:static short-landscape:ml-1 text-[10px] font-semibold tabular-nums text-[#6D5CE7] dark:text-[#A598FF]">
                   {allTiles.length}
                 </span>
               </div>
-              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${sideTab === 'participants' ? 'text-[#6D5CE7] font-medium' : 'text-slate-600'}`}>
-                Peserta
+              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${sideTab === 'participants' ? 'text-[#6D5CE7] dark:text-[#A598FF] font-medium' : 'text-slate-600 dark:text-zinc-300'}`}>
+                {tr(lang, 'Peserta', 'People')}
               </span>
             </button>
 
@@ -2020,19 +2049,19 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               type="button"
               onClick={() => toggleSideTab('chat')}
               className={`relative min-w-[54px] sm:min-w-[62px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 px-2.5 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                sideTab === 'chat' ? 'bg-violet-100/90 text-[#6D5CE7]' : 'hover:bg-slate-100 text-slate-700'
+                sideTab === 'chat' ? 'bg-violet-100/90 dark:bg-violet-950/70 text-[#6D5CE7] dark:text-[#A598FF]' : 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-200'
               }`}
             >
               <div className="relative">
-                <MessageSquare className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${sideTab === 'chat' ? 'text-[#6D5CE7]' : 'text-slate-700'}`} />
+                <MessageSquare className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${sideTab === 'chat' ? 'text-[#6D5CE7] dark:text-[#A598FF]' : 'text-slate-700 dark:text-slate-200'}`} />
                 {messages.length > 0 && (
-                  <span className="absolute -top-1.5 -right-2.5 text-[10px] font-semibold tabular-nums text-[#6D5CE7]">
+                  <span className="absolute -top-1.5 -right-2.5 text-[10px] font-semibold tabular-nums text-[#6D5CE7] dark:text-[#A598FF]">
                     {messages.length}
                   </span>
                 )}
               </div>
-              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${sideTab === 'chat' ? 'text-[#6D5CE7] font-medium' : 'text-slate-600'}`}>
-                Obrolan
+              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${sideTab === 'chat' ? 'text-[#6D5CE7] dark:text-[#A598FF] font-medium' : 'text-slate-600 dark:text-zinc-300'}`}>
+                {tr(lang, 'Obrolan', 'Chat')}
               </span>
             </button>
 
@@ -2040,14 +2069,14 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               <button
                 type="button"
                 onClick={onToggleHandRaised}
-                title={handRaised ? 'Turunkan tangan' : 'Angkat tangan untuk bertanya'}
+                title={handRaised ? tr(lang, 'Turunkan tangan', 'Lower hand') : tr(lang, 'Angkat tangan untuk bertanya', 'Raise hand')}
                 className={`min-w-[54px] sm:min-w-[60px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 px-2.5 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                  handRaised ? 'bg-amber-100 hover:bg-amber-200 text-amber-800' : 'hover:bg-slate-100 text-slate-700'
+                  handRaised ? 'bg-amber-100 dark:bg-amber-950/70 hover:bg-amber-200 dark:hover:bg-amber-950 text-amber-800 dark:text-amber-300' : 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-200'
                 }`}
               >
-                <Hand className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${handRaised ? 'text-amber-600' : 'text-slate-700'}`} />
-                <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${handRaised ? 'text-amber-800 font-semibold' : 'text-slate-600'}`}>
-                  {handRaised ? 'Turunkan' : 'Angkat'}
+                <Hand className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${handRaised ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-200'}`} />
+                <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${handRaised ? 'text-amber-800 dark:text-amber-300 font-semibold' : 'text-slate-600 dark:text-zinc-300'}`}>
+                  {handRaised ? tr(lang, 'Turunkan', 'Lower') : tr(lang, 'Angkat', 'Raise')}
                 </span>
               </button>
             )}
@@ -2066,17 +2095,17 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               className={`min-w-[68px] sm:min-w-[78px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-3 short-landscape:gap-1.5 px-3 rounded-full border flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
                 isLocalScreenSharing
                   ? 'bg-[#10B981] border-[#10B981] text-white'
-                  : 'bg-teal-50 hover:bg-teal-100 border-teal-200/80 text-[#0D9488]'
+                  : 'bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 dark:hover:bg-teal-950 border-teal-200/80 dark:border-teal-800 text-[#0D9488] dark:text-teal-300'
               }`}
             >
               <MonitorUp
                 className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${
-                  isLocalScreenSharing ? 'text-white' : 'text-[#0D9488]'
+                  isLocalScreenSharing ? 'text-white' : 'text-[#0D9488] dark:text-teal-400'
                 }`}
               />
               <span
                 className={`text-[10px] sm:text-[11px] leading-none font-semibold whitespace-nowrap ${
-                  isLocalScreenSharing ? 'text-white' : 'text-[#0F766E]'
+                  isLocalScreenSharing ? 'text-white' : 'text-[#0F766E] dark:text-teal-300'
                 }`}
               >
                 {isLocalScreenSharing ? 'Stop Share' : 'Share Screen'}
@@ -2087,15 +2116,15 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               type="button"
               onClick={handleToggleRecord}
               className={`min-w-[54px] sm:min-w-[62px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 px-2.5 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                isRecording ? 'bg-red-50 hover:bg-red-100' : 'hover:bg-slate-100'
+                isRecording ? 'bg-red-50 dark:bg-red-950/60 hover:bg-red-100 dark:hover:bg-red-950/80' : 'hover:bg-slate-100 dark:hover:bg-zinc-800'
               }`}
             >
               {isRecording ? (
                 <Square className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-[#EF4444] fill-current" />
               ) : (
-                <CircleDot className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-slate-700" />
+                <CircleDot className="w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 text-slate-700 dark:text-slate-200" />
               )}
-              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap ${isRecording ? 'text-[#EF4444] font-medium' : 'text-slate-600 short-landscape:hidden'}`}>
+              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap ${isRecording ? 'text-[#EF4444] font-medium' : 'text-slate-600 dark:text-zinc-300 short-landscape:hidden'}`}>
                 {isRecording ? formatDuration(recordingElapsedSec) : 'Record'}
               </span>
             </button>
@@ -2104,19 +2133,19 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               type="button"
               onClick={() => toggleSideTab('notes')}
               className={`min-w-[54px] sm:min-w-[60px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 px-2.5 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                sideTab === 'notes' ? 'bg-violet-100/90 text-[#6D5CE7]' : 'hover:bg-slate-100 text-slate-700'
+                sideTab === 'notes' ? 'bg-violet-100/90 dark:bg-violet-950/70 text-[#6D5CE7] dark:text-[#A598FF]' : 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-200'
               }`}
             >
               <div className="relative">
-                <FileText className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${sideTab === 'notes' ? 'text-[#6D5CE7]' : 'text-slate-700'}`} />
+                <FileText className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${sideTab === 'notes' ? 'text-[#6D5CE7] dark:text-[#A598FF]' : 'text-slate-700 dark:text-slate-200'}`} />
                 {notes.length > 0 && (
-                  <span className="absolute -top-1.5 -right-2.5 text-[10px] font-semibold tabular-nums text-[#6D5CE7]">
+                  <span className="absolute -top-1.5 -right-2.5 text-[10px] font-semibold tabular-nums text-[#6D5CE7] dark:text-[#A598FF]">
                     {notes.length}
                   </span>
                 )}
               </div>
-              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${sideTab === 'notes' ? 'text-[#6D5CE7] font-medium' : 'text-slate-600'}`}>
-                Catatan
+              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${sideTab === 'notes' ? 'text-[#6D5CE7] dark:text-[#A598FF] font-medium' : 'text-slate-600 dark:text-zinc-300'}`}>
+                {tr(lang, 'Catatan', 'Notes')}
               </span>
             </button>
 
@@ -2124,24 +2153,24 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               type="button"
               onClick={() => toggleSideTab('recordings')}
               className={`min-w-[56px] sm:min-w-[64px] h-12 sm:h-[52px] short-landscape:h-8 short-landscape:min-w-0 short-landscape:flex-row short-landscape:px-2.5 short-landscape:gap-1.5 px-2.5 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
-                sideTab === 'recordings' ? 'bg-violet-100/90 text-[#6D5CE7]' : 'hover:bg-slate-100 text-slate-700'
+                sideTab === 'recordings' ? 'bg-violet-100/90 dark:bg-violet-950/70 text-[#6D5CE7] dark:text-[#A598FF]' : 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-200'
               }`}
             >
               <div className="relative">
-                <Film className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${sideTab === 'recordings' ? 'text-[#6D5CE7]' : 'text-slate-700'}`} />
+                <Film className={`w-[18px] h-[18px] short-landscape:w-4 short-landscape:h-4 ${sideTab === 'recordings' ? 'text-[#6D5CE7] dark:text-[#A598FF]' : 'text-slate-700 dark:text-slate-200'}`} />
                 {recordings.length > 0 && (
-                  <span className="absolute -top-1.5 -right-2.5 text-[10px] font-semibold tabular-nums text-[#6D5CE7]">
+                  <span className="absolute -top-1.5 -right-2.5 text-[10px] font-semibold tabular-nums text-[#6D5CE7] dark:text-[#A598FF]">
                     {recordings.length}
                   </span>
                 )}
               </div>
-              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${sideTab === 'recordings' ? 'text-[#6D5CE7] font-medium' : 'text-slate-600'}`}>
-                Rekaman
+              <span className={`text-[10px] sm:text-[11px] leading-none whitespace-nowrap short-landscape:hidden ${sideTab === 'recordings' ? 'text-[#6D5CE7] dark:text-[#A598FF] font-medium' : 'text-slate-600 dark:text-zinc-300'}`}>
+                {tr(lang, 'Rekaman', 'Clips')}
               </span>
             </button>
           </div>
 
-          <div className="w-px h-7 short-landscape:h-5 bg-slate-200/80 mx-0.5 sm:mx-1 shrink-0" aria-hidden="true" />
+          <div className="w-px h-7 short-landscape:h-5 bg-slate-200/80 dark:bg-zinc-700/80 mx-0.5 sm:mx-1 shrink-0" aria-hidden="true" />
 
           {/* Right: Crimson End / Leave Pill Button */}
           <div className="flex items-center shrink-0 pr-0.5">
@@ -2159,6 +2188,33 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
             </button>
           </div>
         </footer>
+          </div>
+        </div>
+
+        <SidePanel
+          activeTab={sideTab}
+          onClose={() => setSideTab('none')}
+          onSelectTab={setSideTab}
+          roomCode={roomCode}
+          meetingTitle={meetingTitle}
+          scheduledAt={scheduledAt}
+          scheduledEndAt={scheduledEndAt}
+          roomPassword={roomPassword}
+          participants={allTiles.map((t) => t.participant)}
+          localPeerId={localPeerId}
+          messages={messages}
+          onSendMessage={onSendMessage}
+          recordings={recordings}
+          onDeleteRecording={onDeleteRecording}
+          isSignedIn={isSignedIn}
+          hasActiveMeetingDoc={hasActiveMeetingDoc}
+          notes={notes}
+          notesLoading={notesLoading}
+          onAddNote={onAddNote}
+          onDeleteNote={onDeleteNote}
+          onSignIn={onSignIn}
+          lang={lang}
+        />
       </div>
 
       {/* Zoom-style Microphone & Speaker Selector Popover (anchored outside overflow-x-auto dock) */}
@@ -2173,18 +2229,18 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
           <div
             ref={audioMenuRef}
             role="dialog"
-            aria-label="Pengaturan Mikrofon dan Speaker"
+            aria-label={tr(lang, 'Pengaturan Mikrofon dan Speaker', 'Microphone and Speaker Settings')}
             style={{ left: `${audioMenuPos.left}px`, bottom: `${audioMenuPos.bottom}px` }}
-            className="fixed z-50 w-[min(300px,calc(100vw-1.5rem))] max-h-[min(65dvh,420px)] overflow-y-auto rounded-2xl bg-white border-[1.5px] border-slate-300 shadow-[0_16px_40px_rgba(15,23,42,0.18)] py-2 text-xs text-slate-800"
+            className="fixed z-50 w-[min(300px,calc(100vw-1.5rem))] max-h-[min(65dvh,420px)] overflow-y-auto rounded-2xl bg-white dark:bg-zinc-900 border-[1.5px] border-slate-300 dark:border-zinc-700 shadow-[0_16px_40px_rgba(15,23,42,0.18)] py-2 text-xs text-slate-800 dark:text-slate-200"
           >
-            <div className="px-3 py-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-              <Mic className="w-3.5 h-3.5 text-[#6D5CE7]" />
-              <span>Pilih Mikrofon</span>
+            <div className="px-3 py-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
+              <Mic className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#A598FF]" />
+              <span>{tr(lang, 'Pilih Mikrofon', 'Select Microphone')}</span>
             </div>
 
             <div className="px-1.5 space-y-0.5">
               {micDevices.length === 0 ? (
-                <div className="px-2.5 py-1.5 text-slate-500">Mikrofon default perangkat</div>
+                <div className="px-2.5 py-1.5 text-slate-500 dark:text-zinc-400">{tr(lang, 'Mikrofon default perangkat', 'Default device microphone')}</div>
               ) : (
                 micDevices.map((dev, idx) => {
                   const active = selectedMicId ? dev.deviceId === selectedMicId : idx === 0;
@@ -2198,42 +2254,42 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       }}
                       className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 transition-colors cursor-pointer ${
                         active
-                          ? 'bg-violet-50 text-[#6D5CE7] font-semibold'
-                          : 'hover:bg-slate-100 text-slate-700'
+                          ? 'bg-violet-50 dark:bg-violet-950/60 text-[#6D5CE7] dark:text-[#A598FF] font-semibold'
+                          : 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-200'
                       }`}
                     >
                       <span className="w-4 shrink-0 flex items-center justify-center">
-                        {active && <Check className="w-3.5 h-3.5 text-[#6D5CE7]" />}
+                        {active && <Check className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#A598FF]" />}
                       </span>
-                      <span className="truncate">{dev.label || `Mikrofon ${idx + 1}`}</span>
+                      <span className="truncate">{dev.label || `${tr(lang, 'Mikrofon', 'Microphone')} ${idx + 1}`}</span>
                     </button>
                   );
                 })
               )}
             </div>
 
-            <div className="my-2 border-t border-slate-200" />
+            <div className="my-2 border-t border-slate-200 dark:border-zinc-800" />
 
             <div className="px-3 py-1.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
                 <Volume2 className="w-3.5 h-3.5 text-[#10B981]" />
-                <span>Pilih Speaker</span>
+                <span>{tr(lang, 'Pilih Speaker', 'Select Speaker')}</span>
               </div>
               <button
                 type="button"
                 onClick={handleTestSpeaker}
                 disabled={testingSpeaker}
-                className="text-[11px] font-medium text-[#6D5CE7] hover:underline disabled:opacity-50 cursor-pointer"
+                className="text-[11px] font-medium text-[#6D5CE7] dark:text-[#A598FF] hover:underline disabled:opacity-50 cursor-pointer"
               >
-                {testingSpeaker ? 'Memutar...' : 'Tes Suara'}
+                {testingSpeaker ? tr(lang, 'Memutar...', 'Playing...') : tr(lang, 'Tes Suara', 'Test Audio')}
               </button>
             </div>
 
             <div className="px-1.5 space-y-0.5">
               {!supportsSinkId || speakerDevices.length === 0 ? (
-                <div className="px-2.5 py-1.5 text-slate-500 flex items-center gap-2">
+                <div className="px-2.5 py-1.5 text-slate-500 dark:text-zinc-400 flex items-center gap-2">
                   <Check className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
-                  <span>Mengikuti speaker utama perangkat</span>
+                  <span>{tr(lang, 'Mengikuti speaker utama perangkat', 'Using default system speaker')}</span>
                 </div>
               ) : (
                 speakerDevices.map((dev, idx) => {
@@ -2248,12 +2304,12 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       }}
                       className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 transition-colors cursor-pointer ${
                         active
-                          ? 'bg-emerald-50 text-emerald-700 font-semibold'
-                          : 'hover:bg-slate-100 text-slate-700'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-semibold'
+                          : 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-200'
                       }`}
                     >
                       <span className="w-4 shrink-0 flex items-center justify-center">
-                        {active && <Check className="w-3.5 h-3.5 text-emerald-600" />}
+                        {active && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />}
                       </span>
                       <span className="truncate">{dev.label || `Speaker ${idx + 1}`}</span>
                     </button>
@@ -2273,6 +2329,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
         onUploadSnapshotFile={handleUploadSnapshot}
         onUploadDocumentFile={handleUploadDocument}
         errorMessage={shareError}
+        lang={lang}
       />
 
       <BackgroundModal
@@ -2296,6 +2353,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
         isPcDevice={isPcDevice}
         cameraAspect={cameraAspect}
         onChangeCameraAspect={onChangeCameraAspect}
+        lang={lang}
       />
     </div>
   );

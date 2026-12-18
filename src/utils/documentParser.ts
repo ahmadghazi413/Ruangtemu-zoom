@@ -56,7 +56,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
 
 export interface ParsedDocumentResult {
   title: string;
-  fileType: 'pdf' | 'docx' | 'pptx';
+  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx';
   aspectRatio: number;
   pages: string[];
 }
@@ -1524,6 +1524,672 @@ async function parsePptxToPages(
   }
 }
 
+interface ParsedExcelCell {
+  text: string;
+  isNumeric: boolean;
+  isBold: boolean;
+  bgHex?: string;
+}
+
+interface ParsedExcelSheet {
+  name: string;
+  rows: ParsedExcelCell[][];
+  maxCols: number;
+  colWidths: number[];
+}
+
+function colRefToIndex(colLetters: string): number {
+  let idx = 0;
+  const upper = colLetters.toUpperCase();
+  for (let i = 0; i < upper.length; i++) {
+    const code = upper.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      idx = idx * 26 + (code - 64);
+    }
+  }
+  return Math.max(0, idx - 1);
+}
+
+function indexToColLetter(idx: number): string {
+  let n = idx + 1;
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+function formatExcelSerialDate(serial: number): string {
+  if (!Number.isFinite(serial) || serial < 1 || serial > 2958465) return String(serial);
+  // Excel 1900 date epoch (compensating for 1900 leap-year bug)
+  const utcDays = Math.floor(serial) - 25569;
+  const date = new Date(utcDays * 86400 * 1000);
+  if (Number.isNaN(date.getTime())) return String(serial);
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = date.getUTCFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function formatExcelNumeric(raw: string, numFmtCode: string | null, numFmtId: number): string {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return raw;
+
+  const isBuiltinDate =
+    (numFmtId >= 14 && numFmtId <= 22) ||
+    (numFmtId >= 45 && numFmtId <= 47);
+  const codeLower = (numFmtCode || '').replace(/"[^"]*"/g, '').toLowerCase();
+  const looksLikeDate =
+    isBuiltinDate ||
+    (/[ymd]/.test(codeLower) && !/[#0]/.test(codeLower) && !codeLower.includes('general'));
+
+  if (looksLikeDate && num >= 1 && num <= 2958465) {
+    return formatExcelSerialDate(num);
+  }
+
+  const isPercent = numFmtId === 9 || numFmtId === 10 || codeLower.includes('%');
+  if (isPercent) {
+    const pct = Math.round(num * 10000) / 100;
+    return `${pct}%`;
+  }
+
+  if (Number.isInteger(num)) {
+    return Math.abs(num) >= 1000 ? num.toLocaleString('id-ID') : String(num);
+  }
+
+  const rounded = Math.round(num * 1_000_000) / 1_000_000;
+  return Math.abs(rounded) >= 1000
+    ? rounded.toLocaleString('id-ID', { maximumFractionDigits: 4 })
+    : String(rounded);
+}
+
+function renderExcelSheetsToPages(
+  sheets: ParsedExcelSheet[],
+  title: string,
+  onProgress?: (status: string) => void,
+): ParsedDocumentResult {
+  const nonEmptySheets = sheets.filter((s) => s.rows.length > 0 && s.maxCols > 0);
+  if (nonEmptySheets.length === 0) {
+    throw new Error('File Excel tidak memiliki isi sel yang dapat ditampilkan.');
+  }
+
+  const lowSpec = isLowSpecDevice();
+  const pageW = lowSpec ? 1080 : 1280;
+  const pageH = lowSpec ? 608 : 720;
+  const padX = 28;
+  const headerH = 52;
+  const footerH = 30;
+  const colHeadH = 26;
+  const rowNumW = 46;
+  const rowH = 30;
+  const maxRowsPerPage = Math.max(8, Math.floor((pageH - headerH - footerH - colHeadH - 12) / rowH));
+  const tableAvailW = pageW - padX * 2 - rowNumW;
+  const pages: string[] = [];
+
+  for (let sIdx = 0; sIdx < nonEmptySheets.length; sIdx++) {
+    if (pages.length >= MAX_PAGES) break;
+    const sheet = nonEmptySheets[sIdx];
+    onProgress?.(`Menyusun sheet "${sheet.name}"...`);
+
+    const safeMaxCols = Math.min(sheet.maxCols, 40);
+    // Compute visual pixel width per column bounded cleanly for legibility
+    const measuredColWidths: number[] = [];
+    for (let c = 0; c < safeMaxCols; c++) {
+      let maxLen = 4;
+      for (let r = 0; r < Math.min(sheet.rows.length, 80); r++) {
+        const txt = sheet.rows[r]?.[c]?.text || '';
+        if (txt.length > maxLen) maxLen = txt.length;
+      }
+      const hint = sheet.colWidths[c] ? sheet.colWidths[c] * 7.5 : 0;
+      const estimated = Math.max(88, Math.min(240, Math.max(hint, maxLen * 7.5 + 22)));
+      measuredColWidths.push(estimated);
+    }
+
+    // Group columns into horizontal chunks so each page stays crisp and readable
+    const colChunks: Array<{ startCol: number; endCol: number; widths: number[] }> = [];
+    let cCursor = 0;
+    while (cCursor < safeMaxCols) {
+      let usedW = 0;
+      const startCol = cCursor;
+      const chunkWidths: number[] = [];
+      while (cCursor < safeMaxCols) {
+        const w = measuredColWidths[cCursor];
+        if (chunkWidths.length > 0 && (usedW + w > tableAvailW || chunkWidths.length >= 9)) {
+          break;
+        }
+        chunkWidths.push(Math.min(w, tableAvailW));
+        usedW += w;
+        cCursor++;
+      }
+      // Expand chunk widths proportionally if fewer columns leave extra space
+      const totalChunkW = chunkWidths.reduce((a, b) => a + b, 0);
+      const scaleUp = totalChunkW > 0 && totalChunkW < tableAvailW ? Math.min(1.85, tableAvailW / totalChunkW) : 1;
+      const finalWidths = chunkWidths.map((w) => Math.floor(w * scaleUp));
+      // Trim last column if rounding slightly exceeded
+      const sumW = finalWidths.reduce((a, b) => a + b, 0);
+      if (sumW > tableAvailW && finalWidths.length > 0) {
+        finalWidths[finalWidths.length - 1] -= sumW - tableAvailW;
+      }
+      colChunks.push({ startCol, endCol: cCursor - 1, widths: finalWidths });
+    }
+
+    const totalRowPages = Math.ceil(sheet.rows.length / maxRowsPerPage);
+    for (let rPage = 0; rPage < totalRowPages; rPage++) {
+      if (pages.length >= MAX_PAGES) break;
+      const rowStart = rPage * maxRowsPerPage;
+      const rowEnd = Math.min(sheet.rows.length, rowStart + maxRowsPerPage);
+
+      for (let chunkIdx = 0; chunkIdx < colChunks.length; chunkIdx++) {
+        if (pages.length >= MAX_PAGES) break;
+        const chunk = colChunks[chunkIdx];
+        const canvas = document.createElement('canvas');
+        canvas.width = pageW;
+        canvas.height = pageH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('Gagal menyiapkan kanvas Excel.');
+
+        try {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, pageW, pageH);
+
+          // Top spreadsheet header bar
+          ctx.fillStyle = '#ECFDF5';
+          ctx.fillRect(0, 0, pageW, headerH);
+          ctx.strokeStyle = '#A7F3D0';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(0, headerH);
+          ctx.lineTo(pageW, headerH);
+          ctx.stroke();
+
+          ctx.fillStyle = '#065F46';
+          ctx.font = '700 17px "Plus Jakarta Sans", sans-serif';
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'left';
+          ctx.fillText(title.slice(0, 52), padX, headerH / 2);
+
+          const colRangeLabel =
+            colChunks.length > 1
+              ? ` · Kolom ${indexToColLetter(chunk.startCol)}–${indexToColLetter(chunk.endCol)}`
+              : '';
+          const sheetTag = `${sheet.name}${colRangeLabel}`;
+          ctx.font = '600 13px "Plus Jakarta Sans", sans-serif';
+          ctx.textAlign = 'right';
+          ctx.fillStyle = '#047857';
+          ctx.fillText(sheetTag, pageW - padX, headerH / 2);
+
+          const gridTop = headerH + 8;
+          const totalGridW = rowNumW + chunk.widths.reduce((a, b) => a + b, 0);
+
+          // Column header row (A, B, C...)
+          ctx.fillStyle = '#F1F5F9';
+          ctx.fillRect(padX, gridTop, totalGridW, colHeadH);
+          ctx.strokeStyle = '#CBD5E1';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(padX, gridTop, rowNumW, colHeadH);
+
+          let curX = padX + rowNumW;
+          for (let i = 0; i < chunk.widths.length; i++) {
+            const cw = chunk.widths[i];
+            const colLetter = indexToColLetter(chunk.startCol + i);
+            ctx.fillStyle = '#F1F5F9';
+            ctx.fillRect(curX, gridTop, cw, colHeadH);
+            ctx.strokeStyle = '#CBD5E1';
+            ctx.strokeRect(curX, gridTop, cw, colHeadH);
+
+            ctx.fillStyle = '#475569';
+            ctx.font = '700 12px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(colLetter, curX + cw / 2, gridTop + colHeadH / 2);
+            curX += cw;
+          }
+
+          // Data rows
+          for (let r = rowStart; r < rowEnd; r++) {
+            const y = gridTop + colHeadH + (r - rowStart) * rowH;
+            const rowCells = sheet.rows[r] || [];
+            const isHeaderRow = r === 0;
+
+            // Row index gutter
+            ctx.fillStyle = '#F8FAFC';
+            ctx.fillRect(padX, y, rowNumW, rowH);
+            ctx.strokeStyle = '#CBD5E1';
+            ctx.strokeRect(padX, y, rowNumW, rowH);
+
+            ctx.fillStyle = '#64748B';
+            ctx.font = '500 12px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(r + 1), padX + rowNumW / 2, y + rowH / 2);
+
+            let cellX = padX + rowNumW;
+            for (let i = 0; i < chunk.widths.length; i++) {
+              const colIdx = chunk.startCol + i;
+              const cw = chunk.widths[i];
+              const cell = rowCells[colIdx];
+
+              ctx.fillStyle = cell?.bgHex || (isHeaderRow ? '#F1F5F9' : r % 2 === 1 ? '#FFFFFF' : '#F8FAFC');
+              ctx.fillRect(cellX, y, cw, rowH);
+              ctx.strokeStyle = '#CBD5E1';
+              ctx.strokeRect(cellX, y, cw, rowH);
+
+              if (cell && cell.text) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(cellX + 5, y + 2, Math.max(4, cw - 10), rowH - 4);
+                ctx.clip();
+
+                const bold = isHeaderRow || cell.isBold;
+                ctx.fillStyle = isHeaderRow ? '#0F172A' : '#1E293B';
+                ctx.font = `${bold ? '700' : '400'} 13px "Plus Jakarta Sans", sans-serif`;
+                ctx.textBaseline = 'middle';
+
+                const maxTextW = Math.max(8, cw - 14);
+                let display = cell.text.replace(/\s+/g, ' ').trim();
+                if (ctx.measureText(display).width > maxTextW) {
+                  while (display.length > 1 && ctx.measureText(`${display}…`).width > maxTextW) {
+                    display = display.slice(0, -1);
+                  }
+                  display = `${display}…`;
+                }
+
+                if (cell.isNumeric && !isHeaderRow) {
+                  ctx.textAlign = 'right';
+                  ctx.fillText(display, cellX + cw - 7, y + rowH / 2);
+                } else {
+                  ctx.textAlign = 'left';
+                  ctx.fillText(display, cellX + 7, y + rowH / 2);
+                }
+                ctx.restore();
+              }
+
+              cellX += cw;
+            }
+          }
+
+          // Footer note
+          ctx.fillStyle = '#64748B';
+          ctx.font = '500 12px "Plus Jakarta Sans", sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(
+            `Baris ${rowStart + 1}–${rowEnd} dari ${sheet.rows.length}`,
+            padX,
+            pageH - footerH / 2,
+          );
+          ctx.textAlign = 'right';
+          ctx.fillText(`Slide ${pages.length + 1}`, pageW - padX, pageH - footerH / 2);
+
+          pages.push(canvasToCompactDataUrl(canvas, 0.86));
+        } finally {
+          releaseCanvas(canvas);
+        }
+      }
+    }
+  }
+
+  return {
+    title,
+    fileType: 'xlsx',
+    aspectRatio: pageW / pageH,
+    pages,
+  };
+}
+
+async function parseXlsxToPages(
+  arrayBuffer: ArrayBuffer,
+  title: string,
+  onProgress?: (status: string) => void,
+): Promise<ParsedDocumentResult> {
+  onProgress?.('Membaca file Excel (.xlsx)...');
+  const zip = await JSZip.loadAsync(arrayBuffer);
+  const xmlParser = new DOMParser();
+
+  // 1. Parse sharedStrings.xml
+  const sharedStrings: string[] = [];
+  const ssFile = findZipEntry(zip, 'xl/sharedStrings.xml');
+  if (ssFile) {
+    try {
+      const ssDoc = xmlParser.parseFromString(await ssFile.async('text'), 'application/xml');
+      const siNodes = ssDoc.getElementsByTagName('*');
+      for (let i = 0; i < siNodes.length; i++) {
+        if (siNodes[i].localName !== 'si') continue;
+        const tNodes = siNodes[i].getElementsByTagName('*');
+        let text = '';
+        for (let j = 0; j < tNodes.length; j++) {
+          if (tNodes[j].localName === 't') {
+            text += tNodes[j].textContent || '';
+          }
+        }
+        sharedStrings.push(text);
+      }
+    } catch {
+      // ignore malformed sharedStrings
+    }
+  }
+
+  // 2. Parse styles.xml for basic date/percent number formats & bold fonts
+  const numFmtMap = new Map<number, string>();
+  const cellXfs: Array<{ numFmtId: number; fontId: number }> = [];
+  const boldFontIds = new Set<number>();
+  const stylesFile = findZipEntry(zip, 'xl/styles.xml');
+  if (stylesFile) {
+    try {
+      const stylesDoc = xmlParser.parseFromString(await stylesFile.async('text'), 'application/xml');
+      const all = stylesDoc.getElementsByTagName('*');
+      let fontIdx = 0;
+      for (let i = 0; i < all.length; i++) {
+        const el = all[i];
+        if (el.localName === 'numFmt') {
+          const id = Number(el.getAttribute('numFmtId'));
+          const code = el.getAttribute('formatCode') || '';
+          if (Number.isFinite(id)) numFmtMap.set(id, code);
+        } else if (el.localName === 'font' && el.parentElement?.localName === 'fonts') {
+          if (findDirectChildrenByLocalName(el, 'b').length > 0) {
+            boldFontIds.add(fontIdx);
+          }
+          fontIdx++;
+        } else if (el.localName === 'xf' && el.parentElement?.localName === 'cellXfs') {
+          const numFmtId = Number(el.getAttribute('numFmtId') || 0);
+          const fontId = Number(el.getAttribute('fontId') || 0);
+          cellXfs.push({
+            numFmtId: Number.isFinite(numFmtId) ? numFmtId : 0,
+            fontId: Number.isFinite(fontId) ? fontId : 0,
+          });
+        }
+      }
+    } catch {
+      // ignore styles parsing errors
+    }
+  }
+
+  // 3. Resolve ordered sheets via workbook.xml + workbook.xml.rels
+  const wbRels = await parseZipRels(zip, xmlParser, 'xl/_rels/workbook.xml.rels', 'xl');
+  const orderedSheets: Array<{ name: string; path: string }> = [];
+  const wbFile = findZipEntry(zip, 'xl/workbook.xml');
+  if (wbFile) {
+    try {
+      const wbDoc = xmlParser.parseFromString(await wbFile.async('text'), 'application/xml');
+      const nodes = wbDoc.getElementsByTagName('*');
+      for (let i = 0; i < nodes.length; i++) {
+        if (nodes[i].localName !== 'sheet') continue;
+        const name = nodes[i].getAttribute('name') || `Sheet ${orderedSheets.length + 1}`;
+        const rId =
+          nodes[i].getAttribute('r:id') ||
+          nodes[i].getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+        const target = rId ? wbRels.byId.get(rId) : null;
+        if (target && findZipEntry(zip, target)) {
+          orderedSheets.push({ name, path: target });
+        }
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  if (orderedSheets.length === 0) {
+    const sheetKeys = Object.keys(zip.files)
+      .filter((p) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(p))
+      .sort((a, b) => {
+        const na = Number(a.match(/sheet(\d+)\.xml/i)?.[1] || 0);
+        const nb = Number(b.match(/sheet(\d+)\.xml/i)?.[1] || 0);
+        return na - nb;
+      });
+    sheetKeys.forEach((p, idx) => orderedSheets.push({ name: `Sheet ${idx + 1}`, path: p }));
+  }
+
+  const parsedSheets: ParsedExcelSheet[] = [];
+  for (const sheetInfo of orderedSheets.slice(0, 12)) {
+    const sheetFile = findZipEntry(zip, sheetInfo.path);
+    if (!sheetFile) continue;
+    const sheetDoc = xmlParser.parseFromString(await sheetFile.async('text'), 'application/xml');
+
+    const colWidths: number[] = [];
+    const colNodes = sheetDoc.getElementsByTagName('*');
+    for (let i = 0; i < colNodes.length; i++) {
+      if (colNodes[i].localName !== 'col') continue;
+      const min = Number(colNodes[i].getAttribute('min') || 1);
+      const max = Number(colNodes[i].getAttribute('max') || min);
+      const w = Number(colNodes[i].getAttribute('width') || 0);
+      if (Number.isFinite(w) && w > 0) {
+        for (let c = Math.max(1, min); c <= Math.min(40, max); c++) {
+          colWidths[c - 1] = w;
+        }
+      }
+    }
+
+    const rowMap = new Map<number, ParsedExcelCell[]>();
+    let maxRowIdx = -1;
+    let maxColIdx = -1;
+
+    const rowNodes = sheetDoc.getElementsByTagName('*');
+    let sequentialRow = 0;
+    for (let i = 0; i < rowNodes.length; i++) {
+      if (rowNodes[i].localName !== 'row') continue;
+      const rAttr = Number(rowNodes[i].getAttribute('r'));
+      const rowIdx = Number.isFinite(rAttr) && rAttr > 0 ? rAttr - 1 : sequentialRow;
+      sequentialRow = rowIdx + 1;
+      if (rowIdx > 1200) continue; // cap huge sheets sensibly
+
+      const rowArr: ParsedExcelCell[] = rowMap.get(rowIdx) || [];
+      let sequentialCol = 0;
+
+      for (const cellEl of findDirectChildrenByLocalName(rowNodes[i], 'c')) {
+        const ref = cellEl.getAttribute('r') || '';
+        const refMatch = /^([A-Za-z]+)(\d+)$/.exec(ref);
+        const colIdx = refMatch ? colRefToIndex(refMatch[1]) : sequentialCol;
+        sequentialCol = colIdx + 1;
+        if (colIdx >= 40) continue;
+
+        const t = cellEl.getAttribute('t') || 'n';
+        const styleIdx = Number(cellEl.getAttribute('s') || -1);
+        const xf = styleIdx >= 0 ? cellXfs[styleIdx] : undefined;
+        const isBold = xf ? boldFontIds.has(xf.fontId) : false;
+
+        let text = '';
+        let isNumeric = false;
+
+        if (t === 's') {
+          const vEl = findDirectChildrenByLocalName(cellEl, 'v')[0];
+          const ssIdx = Number(vEl?.textContent || -1);
+          text = Number.isInteger(ssIdx) && ssIdx >= 0 ? (sharedStrings[ssIdx] ?? '') : '';
+        } else if (t === 'inlineStr') {
+          const isEl = findDirectChildrenByLocalName(cellEl, 'is')[0];
+          text = isEl?.textContent || '';
+        } else if (t === 'b') {
+          const vEl = findDirectChildrenByLocalName(cellEl, 'v')[0];
+          text = vEl?.textContent === '1' ? 'TRUE' : 'FALSE';
+        } else if (t === 'str' || t === 'e') {
+          const vEl = findDirectChildrenByLocalName(cellEl, 'v')[0];
+          text = vEl?.textContent || '';
+        } else {
+          const vEl = findDirectChildrenByLocalName(cellEl, 'v')[0];
+          const rawVal = (vEl?.textContent || '').trim();
+          if (rawVal) {
+            const numFmtId = xf?.numFmtId ?? 0;
+            const numFmtCode = numFmtMap.get(numFmtId) || null;
+            text = formatExcelNumeric(rawVal, numFmtCode, numFmtId);
+            isNumeric = !text.includes('/') || /^[0-9.,%-]+$/.test(text);
+          }
+        }
+
+        if (text.trim()) {
+          rowArr[colIdx] = { text: text.trim(), isNumeric, isBold };
+          if (rowIdx > maxRowIdx) maxRowIdx = rowIdx;
+          if (colIdx > maxColIdx) maxColIdx = colIdx;
+        }
+      }
+
+      if (rowArr.length > 0) {
+        rowMap.set(rowIdx, rowArr);
+      }
+    }
+
+    if (maxRowIdx >= 0 && maxColIdx >= 0) {
+      const compactRows: ParsedExcelCell[][] = [];
+      for (let r = 0; r <= maxRowIdx; r++) {
+        const existing = rowMap.get(r);
+        if (existing) {
+          compactRows.push(existing);
+        } else if (compactRows.length > 0) {
+          compactRows.push([]);
+        }
+      }
+      // Trim trailing blank rows
+      while (compactRows.length > 0 && compactRows[compactRows.length - 1].every((c) => !c || !c.text)) {
+        compactRows.pop();
+      }
+      if (compactRows.length > 0) {
+        parsedSheets.push({
+          name: sheetInfo.name,
+          rows: compactRows,
+          maxCols: maxColIdx + 1,
+          colWidths,
+        });
+      }
+    }
+  }
+
+  return renderExcelSheetsToPages(parsedSheets, title, onProgress);
+}
+
+function parseDelimitedText(text: string): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const firstLine = clean.split(/\r?\n/, 1)[0] || '';
+  const tabCount = (firstLine.match(/\t/g) || []).length;
+  const semiCount = (firstLine.match(/;/g) || []).length;
+  const commaCount = (firstLine.match(/,/g) || []).length;
+  const delimiter = tabCount >= semiCount && tabCount >= commaCount && tabCount > 0
+    ? '\t'
+    : semiCount > commaCount
+      ? ';'
+      : ',';
+
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"' && clean[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(cell.trim());
+      cell = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && clean[i + 1] === '\n') i++;
+      row.push(cell.trim());
+      if (row.some((v) => v.length > 0)) rows.push(row);
+      row = [];
+      cell = '';
+      if (rows.length >= 1200) break;
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell.trim());
+    if (row.some((v) => v.length > 0)) rows.push(row);
+  }
+  return rows;
+}
+
+function parseTextSpreadsheetToPages(
+  rawText: string,
+  title: string,
+  onProgress?: (status: string) => void,
+): ParsedDocumentResult {
+  onProgress?.('Membaca data tabel Excel / CSV...');
+  const trimmed = rawText.trim();
+  const sheets: ParsedExcelSheet[] = [];
+
+  if (/<\s*(table|tr|html)/i.test(trimmed)) {
+    const doc = new DOMParser().parseFromString(trimmed, 'text/html');
+    const tables = Array.from(doc.querySelectorAll('table'));
+    tables.slice(0, 6).forEach((tbl, tIdx) => {
+      const rows: ParsedExcelCell[][] = [];
+      let maxCols = 0;
+      tbl.querySelectorAll('tr').forEach((tr) => {
+        if (rows.length >= 1200) return;
+        const cells = Array.from(tr.querySelectorAll('th, td')).slice(0, 40).map((td) => {
+          const text = (td.textContent || '').replace(/\s+/g, ' ').trim();
+          const isNumeric = Boolean(text) && /^-?[0-9.,]+%?$/.test(text);
+          return { text, isNumeric, isBold: td.tagName.toLowerCase() === 'th' };
+        });
+        if (cells.some((c) => c.text)) {
+          rows.push(cells);
+          if (cells.length > maxCols) maxCols = cells.length;
+        }
+      });
+      if (rows.length > 0) {
+        sheets.push({ name: `Sheet ${tIdx + 1}`, rows, maxCols, colWidths: [] });
+      }
+    });
+  } else if (/<\s*Workbook/i.test(trimmed) || /<\s*Worksheet/i.test(trimmed)) {
+    const xmlDoc = new DOMParser().parseFromString(trimmed, 'application/xml');
+    const wsNodes = xmlDoc.getElementsByTagName('*');
+    for (let i = 0; i < wsNodes.length; i++) {
+      if (wsNodes[i].localName !== 'Worksheet') continue;
+      const wsName = wsNodes[i].getAttribute('ss:Name') || wsNodes[i].getAttribute('Name') || `Sheet ${sheets.length + 1}`;
+      const rows: ParsedExcelCell[][] = [];
+      let maxCols = 0;
+      const trNodes = wsNodes[i].getElementsByTagName('*');
+      for (let r = 0; r < trNodes.length; r++) {
+        if (trNodes[r].localName !== 'Row' || rows.length >= 1200) continue;
+        const rowCells: ParsedExcelCell[] = [];
+        let colCursor = 0;
+        for (const cNode of findDirectChildrenByLocalName(trNodes[r], 'Cell')) {
+          const idxAttr = Number(cNode.getAttribute('ss:Index') || cNode.getAttribute('Index'));
+          if (Number.isFinite(idxAttr) && idxAttr > 0) colCursor = idxAttr - 1;
+          if (colCursor >= 40) break;
+          const dataEl = findFirstByLocalName(cNode, 'Data');
+          const text = (dataEl?.textContent || cNode.textContent || '').trim();
+          const typeAttr = (dataEl?.getAttribute('ss:Type') || dataEl?.getAttribute('Type') || '').toLowerCase();
+          rowCells[colCursor] = {
+            text,
+            isNumeric: typeAttr === 'number' || /^-?[0-9.,]+%?$/.test(text),
+            isBold: false,
+          };
+          colCursor++;
+          if (colCursor > maxCols) maxCols = colCursor;
+        }
+        if (rowCells.some((c) => c?.text)) rows.push(rowCells);
+      }
+      if (rows.length > 0) {
+        sheets.push({ name: wsName, rows, maxCols, colWidths: [] });
+      }
+    }
+  } else {
+    const rawRows = parseDelimitedText(trimmed);
+    const maxCols = rawRows.reduce((m, r) => Math.max(m, r.length), 0);
+    const rows: ParsedExcelCell[][] = rawRows.map((r) =>
+      r.slice(0, 40).map((text) => ({
+        text,
+        isNumeric: Boolean(text) && /^-?[0-9.,]+%?$/.test(text),
+        isBold: false,
+      })),
+    );
+    if (rows.length > 0) {
+      sheets.push({ name: 'Data', rows, maxCols: Math.min(40, maxCols), colWidths: [] });
+    }
+  }
+
+  return renderExcelSheetsToPages(sheets, title, onProgress);
+}
+
 export async function parseProjectDocumentFile(
   file: File,
   onProgress?: (status: string) => void,
@@ -1557,6 +2223,34 @@ export async function parseProjectDocumentFile(
   ) {
     return parsePptxToPages(buffer, cleanTitle, onProgress);
   }
+  if (
+    ext === 'xlsx' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  ) {
+    return parseXlsxToPages(buffer, cleanTitle, onProgress);
+  }
+  if (ext === 'csv' || file.type === 'text/csv') {
+    const text = new TextDecoder('utf-8').decode(buffer);
+    return parseTextSpreadsheetToPages(text, cleanTitle, onProgress);
+  }
+  if (ext === 'xls' || file.type === 'application/vnd.ms-excel') {
+    const head = new Uint8Array(buffer.slice(0, 8));
+    const isOle2Binary =
+      head.length >= 4 && head[0] === 0xd0 && head[1] === 0xcf && head[2] === 0x11 && head[3] === 0xe0;
+    const isZip = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
+    if (isZip) {
+      return parseXlsxToPages(buffer, cleanTitle, onProgress);
+    }
+    if (isOle2Binary) {
+      throw new Error(
+        'Format .xls biner versi lama belum didukung langsung di browser. Simpan file sebagai .xlsx, .csv, atau .pdf lalu unggah kembali.',
+      );
+    }
+    const text = new TextDecoder('utf-8').decode(buffer);
+    return parseTextSpreadsheetToPages(text, cleanTitle, onProgress);
+  }
 
-  throw new Error('Format file belum didukung. Gunakan file PDF (.pdf), Word (.docx), atau PowerPoint (.pptx).');
+  throw new Error(
+    'Format file belum didukung. Gunakan file PDF (.pdf), Word (.docx), Excel (.xlsx / .csv), atau PowerPoint (.pptx).',
+  );
 }

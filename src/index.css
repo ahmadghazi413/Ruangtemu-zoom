@@ -24,6 +24,13 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
+  html.dark,
+  html.dark body,
+  html.dark #root {
+    background-color: #09090b;
+    color: #f8fafc;
+  }
+
   @media (max-width: 767px) {
     input,
     select,
@@ -37,7 +44,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle custom scrollbars matching crisp light surfaces */
+/* Subtle custom scrollbars matching crisp light & dark surfaces */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -54,4 +61,12 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(15, 23, 42, 0.28);
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: rgba(248, 250, 252, 0.18);
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(248, 250, 252, 0.32);
 }

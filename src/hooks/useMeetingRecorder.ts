@@ -12,6 +12,15 @@ import type {
 import { renderAnnotationStrokes } from '../utils/annotationDraw';
 import { clampPresentationViewport } from '../utils/presentation';
 import { isUltraLowRamDevice } from '../utils/deviceTier';
+import {
+  MAX_RECORDING_SECONDS,
+  RECORDING_RETENTION_MS,
+  deleteStoredRecording,
+  loadValidStoredRecordings,
+  saveStoredRecording,
+} from '../utils/recordingStorage';
+
+import { tr, type AppLang } from '../utils/i18n';
 
 interface RecordingInputs {
   roomCode: string;
@@ -31,6 +40,7 @@ interface RecordingInputs {
   presentationViewport: PresentationViewport;
   viewMode: 'gallery' | 'speaker';
   pinnedPeerId: string | null;
+  lang?: AppLang;
 }
 
 interface RecorderTile {
@@ -177,7 +187,8 @@ function buildZiiYouWatermarkCanvas(): HTMLCanvasElement | null {
   const mCtx = measureCanvas.getContext('2d');
   if (!mCtx) return null;
 
-  const useZiiYou = typeof window !== 'undefined' && window.location.hostname.toLowerCase().includes('ziiyou');
+  const useZiiYou =
+    typeof window === 'undefined' || !window.location.hostname.toLowerCase().includes('rapatonline');
   const firstPart = useZiiYou ? 'Zii ' : 'Rapat';
   const secondPart = useZiiYou ? 'You!' : 'Online';
 
@@ -283,11 +294,13 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [recordings, setRecordings] = useState<RecordedClip[]>([]);
   const [recorderError, setRecorderError] = useState<string | null>(null);
+  const [autoStoppedNotice, setAutoStoppedNotice] = useState<string | null>(null);
 
   const inputsRef = useRef(inputs);
   inputsRef.current = inputs;
 
   const stopHandlerRef = useRef<(() => void) | null>(null);
+  const autoStoppedRef = useRef<boolean>(false);
   const rafRef = useRef<number>(0);
   const intervalRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -316,6 +329,65 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
   useEffect(() => {
     void ensureWatermarkLoaded();
   }, [ensureWatermarkLoaded]);
+
+  // Hydrate persisted recordings (24h retention) from IndexedDB on startup & auto-expire
+  useEffect(() => {
+    let active = true;
+    void loadValidStoredRecordings().then((stored) => {
+      if (!active || stored.length === 0) return;
+      setRecordings((prev) => {
+        const existingIds = new Set(prev.map((r) => r.id));
+        const hydrated: RecordedClip[] = [];
+        for (const item of stored) {
+          if (existingIds.has(item.id)) continue;
+          const url = URL.createObjectURL(item.cleanBlob);
+          const watermarkedUrl =
+            item.watermarkedBlob && item.watermarkedBlob.size > 0
+              ? URL.createObjectURL(item.watermarkedBlob)
+              : undefined;
+          hydrated.push({
+            id: item.id,
+            roomCode: item.roomCode,
+            url,
+            watermarkedUrl,
+            filename: item.filename,
+            durationSec: item.durationSec,
+            createdAt: item.createdAt,
+            expiresAt: item.expiresAt,
+            autoStopped: item.autoStopped,
+            sizeBytes: item.sizeBytes,
+            watermarkedSizeBytes: item.watermarkedSizeBytes,
+            mimeType: item.mimeType,
+          });
+        }
+        return hydrated.length > 0 ? [...prev, ...hydrated].sort((a, b) => b.createdAt - a.createdAt) : prev;
+      });
+    });
+
+    const pruneInterval = window.setInterval(() => {
+      const now = Date.now();
+      setRecordings((prev) => {
+        const hasExpired = prev.some((r) => r.expiresAt && r.expiresAt <= now);
+        if (!hasExpired) return prev;
+        const kept: RecordedClip[] = [];
+        for (const r of prev) {
+          if (r.expiresAt && r.expiresAt <= now) {
+            URL.revokeObjectURL(r.url);
+            if (r.watermarkedUrl) URL.revokeObjectURL(r.watermarkedUrl);
+            void deleteStoredRecording(r.id);
+          } else {
+            kept.push(r);
+          }
+        }
+        return kept;
+      });
+    }, 60_000);
+
+    return () => {
+      active = false;
+      window.clearInterval(pruneInterval);
+    };
+  }, []);
 
   const getOrCreateVideoEl = useCallback((key: string, stream: MediaStream): HTMLVideoElement => {
     let vid = videoElementsRef.current.get(key);
@@ -405,7 +477,10 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
     return { x, y, w, h };
   };
 
-  const stopRecording = useCallback(() => {
+  const stopRecording = useCallback((reason: 'manual' | 'auto-limit' | 'leave' = 'manual') => {
+    if (reason === 'auto-limit') {
+      autoStoppedRef.current = true;
+    }
     if (stopHandlerRef.current) {
       const fn = stopHandlerRef.current;
       stopHandlerRef.current = null;
@@ -433,6 +508,8 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
 
   const startRecording = useCallback(async () => {
     setRecorderError(null);
+    setAutoStoppedNotice(null);
+    autoStoppedRef.current = false;
 
     try {
       await Promise.race([
@@ -445,7 +522,13 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
       canvas.height = ultraLowRam ? 540 : 720;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        setRecorderError('Gagal membuat kanvas rekaman.');
+        setRecorderError(
+          tr(
+            inputsRef.current.lang ?? 'id',
+            'Gagal membuat kanvas rekaman.',
+            'Failed to create recording canvas.',
+          ),
+        );
         return;
       }
 
@@ -522,7 +605,7 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
         const fontSize = w < 180 ? 11 : 13;
         ctx.font = `500 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
         const maxTextW = Math.max(24, w - 24);
-        let label = tile.label || 'Peserta';
+        let label = tile.label || tr(inputsRef.current.lang ?? 'id', 'Peserta', 'Participant');
         if (ctx.measureText(label).width > maxTextW) {
           while (label.length > 1 && ctx.measureText(`${label}…`).width > maxTextW) {
             label = label.slice(0, -1);
@@ -601,7 +684,7 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
           {
             key: 'local-cam',
             id: cur.localPeerId,
-            label: cur.localName || 'Anda',
+            label: cur.localName || tr(cur.lang ?? 'id', 'Anda', 'You'),
             camOn: cur.localCamOn,
             stream: cur.localStream,
           },
@@ -876,20 +959,53 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
           watermarkedBlob && watermarkedBlob.size > 0
             ? URL.createObjectURL(watermarkedBlob)
             : undefined;
-        const durationSec = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
-        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+        const createdAt = Date.now();
+        const expiresAt = createdAt + RECORDING_RETENTION_MS;
+        const durationSec = Math.max(1, Math.round((createdAt - startTimeRef.current) / 1000));
+        const stamp = new Date(createdAt).toISOString().slice(0, 19).replace(/[:T]/g, '-');
+        const room = inputsRef.current.roomCode || 'ziiyou';
+        const wasAutoStopped = autoStoppedRef.current;
+        autoStoppedRef.current = false;
+        const clipId = `${createdAt}-${Math.random().toString(36).slice(2, 6)}`;
+        const filename = `rekaman-${room}-${stamp}.${ext}`;
         const clip: RecordedClip = {
-          id: `${Date.now()}`,
+          id: clipId,
+          roomCode: room,
           url,
           watermarkedUrl,
-          filename: `rekaman-${inputsRef.current.roomCode}-${stamp}.${ext}`,
+          filename,
           durationSec,
-          createdAt: Date.now(),
+          createdAt,
+          expiresAt,
+          autoStopped: wasAutoStopped,
           sizeBytes: cleanBlob.size,
           watermarkedSizeBytes: watermarkedBlob?.size,
           mimeType,
         };
         setRecordings((prev) => [clip, ...prev]);
+        if (wasAutoStopped) {
+          setAutoStoppedNotice(
+            tr(
+              inputsRef.current.lang ?? 'id',
+              'Rekaman dihentikan otomatis setelah batas maksimal 30 menit dan disimpan selama 24 jam.',
+              'Recording stopped automatically at the 30-minute limit and is saved for 24 hours.',
+            ),
+          );
+        }
+        void saveStoredRecording({
+          id: clipId,
+          roomCode: room,
+          filename,
+          durationSec,
+          createdAt,
+          expiresAt,
+          autoStopped: wasAutoStopped,
+          sizeBytes: cleanBlob.size,
+          watermarkedSizeBytes: watermarkedBlob?.size,
+          mimeType,
+          cleanBlob,
+          watermarkedBlob,
+        });
       };
 
       const webCodecsChoice = await selectWebCodecsConfig(
@@ -957,7 +1073,14 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
             }
           },
           error: (err) => {
-            setRecorderError(err?.message || 'Encoder video berhenti tiba-tiba.');
+            setRecorderError(
+              err?.message ||
+                tr(
+                  inputsRef.current.lang ?? 'id',
+                  'Encoder video berhenti tiba-tiba.',
+                  'Video encoder stopped unexpectedly.',
+                ),
+            );
           },
         });
 
@@ -1000,7 +1123,14 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
             }
           },
           error: (err) => {
-            setRecorderError(err?.message || 'Encoder audio berhenti tiba-tiba.');
+            setRecorderError(
+              err?.message ||
+                tr(
+                  inputsRef.current.lang ?? 'id',
+                  'Encoder audio berhenti tiba-tiba.',
+                  'Audio encoder stopped unexpectedly.',
+                ),
+            );
           },
         });
 
@@ -1212,7 +1342,15 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
                 }
               }
             } catch (err) {
-              setRecorderError(err instanceof Error ? err.message : 'Gagal menyimpan file rekaman.');
+              setRecorderError(
+                err instanceof Error
+                  ? err.message
+                  : tr(
+                      inputsRef.current.lang ?? 'id',
+                      'Gagal menyimpan file rekaman.',
+                      'Failed to save recording file.',
+                    ),
+              );
             } finally {
               closed = true;
               cleanupAudioGraph();
@@ -1221,7 +1359,11 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
         };
 
         timerRef.current = window.setInterval(() => {
-          setElapsedSec(Math.floor((Date.now() - startTimeRef.current) / 1000));
+          const sec = Math.floor((Date.now() - startTimeRef.current) / 1000);
+          setElapsedSec(sec);
+          if (sec >= MAX_RECORDING_SECONDS) {
+            stopRecording('auto-limit');
+          }
         }, 500);
         return;
       }
@@ -1229,7 +1371,13 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
       // Fallback path: MediaRecorder (prefer WebM + fixWebmDuration since Chrome MediaRecorder MP4 is unseekable fMP4)
       if (typeof MediaRecorder === 'undefined') {
         cleanupAudioGraph();
-        setRecorderError('Browser ini tidak mendukung perekaman video.');
+        setRecorderError(
+          tr(
+            inputsRef.current.lang ?? 'id',
+            'Browser ini tidak mendukung perekaman video.',
+            'This browser does not support video recording.',
+          ),
+        );
         return;
       }
 
@@ -1370,10 +1518,21 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
       setIsRecording(true);
 
       timerRef.current = window.setInterval(() => {
-        setElapsedSec(Math.floor((Date.now() - startTimeRef.current) / 1000));
+        const sec = Math.floor((Date.now() - startTimeRef.current) / 1000);
+        setElapsedSec(sec);
+        if (sec >= MAX_RECORDING_SECONDS) {
+          stopRecording('auto-limit');
+        }
       }, 500);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal memulai perekaman.';
+      const msg =
+        err instanceof Error
+          ? err.message
+          : tr(
+              inputsRef.current.lang ?? 'id',
+              'Gagal memulai perekaman.',
+              'Failed to start recording.',
+            );
       setRecorderError(msg);
       stopRecording();
     }
@@ -1390,6 +1549,11 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
       }
       return prev.filter((r) => r.id !== id);
     });
+    void deleteStoredRecording(id);
+  }, []);
+
+  const clearAutoStoppedNotice = useCallback(() => {
+    setAutoStoppedNotice(null);
   }, []);
 
   useEffect(() => {
@@ -1415,8 +1579,11 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
   return {
     isRecording,
     elapsedSec,
+    maxRecordingSeconds: MAX_RECORDING_SECONDS,
     recordings,
     recorderError,
+    autoStoppedNotice,
+    clearAutoStoppedNotice,
     audioCtxRef,
     mixerDestRef,
     startRecording,

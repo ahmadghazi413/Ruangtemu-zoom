@@ -4,6 +4,7 @@ import { useAudioLevel } from '../hooks/useAudioLevel';
 import { getInitials } from '../utils/audio';
 
 import type { CameraAspectRatio, NetworkQualityLevel } from '../types';
+import { type AppLang, tr } from '../utils/i18n';
 
 interface VideoTileProps {
   name: string;
@@ -21,6 +22,9 @@ interface VideoTileProps {
   compact?: boolean;
   mediaRevision?: number;
   audioOutputId?: string;
+  iceConnectionState?: RTCIceConnectionState;
+  raiseNameTag?: boolean;
+  lang?: AppLang;
 }
 
 export const VideoTile: React.FC<VideoTileProps> = ({
@@ -39,6 +43,9 @@ export const VideoTile: React.FC<VideoTileProps> = ({
   compact = false,
   mediaRevision = 0,
   audioOutputId = '',
+  iceConnectionState,
+  raiseNameTag = false,
+  lang = 'id',
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [trackRevision, setTrackRevision] = React.useState(0);
@@ -47,7 +54,7 @@ export const VideoTile: React.FC<VideoTileProps> = ({
 
   const hasLiveVideo =
     Boolean(stream) &&
-    camOn &&
+    (isLocal ? camOn : (camOn || Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)))) &&
     Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled));
 
   useEffect(() => {
@@ -107,11 +114,11 @@ export const VideoTile: React.FC<VideoTileProps> = ({
   return (
     <div
       className={`group relative w-full h-full min-h-0 overflow-hidden rounded-xl shadow-xs transition-shadow duration-150 ${
-        hasLiveVideo ? 'bg-black' : 'bg-white'
+        hasLiveVideo ? 'bg-black' : 'bg-white dark:bg-zinc-900'
       } ${
         isSpeaking
           ? 'ring-2 ring-[#10B981] border border-[#10B981]'
-          : 'border border-slate-200'
+          : 'border border-slate-200 dark:border-zinc-800'
       }`}
     >
       {/* Keep video element mounted so remote audio plays even when camera is off */}
@@ -140,7 +147,7 @@ export const VideoTile: React.FC<VideoTileProps> = ({
       )}
 
       {!hasLiveVideo && (
-        <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-white via-[#F8FAFC] to-violet-50/50">
+        <div className="w-full h-full flex flex-col items-center justify-center gap-2 p-2 bg-gradient-to-br from-white via-[#F8FAFC] to-violet-50/50 dark:from-zinc-900 dark:via-zinc-900 dark:to-zinc-800">
           <div
             className={`rounded-2xl bg-gradient-to-br from-[#5B6CF9] via-[#7C5CFA] to-[#2BB8B3] shadow-sm flex items-center justify-center font-semibold text-white ${
               compact
@@ -150,6 +157,27 @@ export const VideoTile: React.FC<VideoTileProps> = ({
           >
             {getInitials(name)}
           </div>
+          {!isLocal && camOn && !compact && (
+            <div className="text-center px-2 max-w-full">
+              {iceConnectionState === 'failed' ? (
+                <span className="inline-block text-[10px] sm:text-[11px] text-amber-700 dark:text-amber-300 font-medium bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 rounded-full border border-amber-200 dark:border-amber-800 shadow-xs">
+                  {tr(lang, 'Koneksi P2P terkendala (Perlu relay TURN)', 'P2P connection issue (TURN relay needed)')}
+                </span>
+              ) : iceConnectionState === 'disconnected' ? (
+                <span className="inline-block text-[10px] sm:text-[11px] text-amber-700 dark:text-amber-300 font-medium bg-amber-50/80 dark:bg-amber-950/50 px-2 py-0.5 rounded-full border border-amber-200 dark:border-amber-800">
+                  {tr(lang, 'Koneksi terputus (Menghubungkan ulang...)', 'Disconnected (Reconnecting...)')}
+                </span>
+              ) : iceConnectionState === 'checking' || iceConnectionState === 'new' ? (
+                <span className="inline-block text-[10px] sm:text-[11px] text-slate-500 dark:text-zinc-400 font-medium animate-pulse">
+                  {tr(lang, 'Menghubungkan video WebRTC...', 'Connecting WebRTC video...')}
+                </span>
+              ) : (
+                <span className="inline-block text-[10px] sm:text-[11px] text-slate-400 dark:text-zinc-500 font-normal">
+                  {tr(lang, 'Kamera aktif', 'Camera on')}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -161,10 +189,10 @@ export const VideoTile: React.FC<VideoTileProps> = ({
               ? 'top-1 left-1 px-1.5 py-0.5 text-[10px]'
               : 'top-2 left-2 px-2 py-0.5 text-[11px]'
           }`}
-          title="Mengangkat tangan"
+          title={tr(lang, 'Mengangkat tangan', 'Hand raised')}
         >
           <Hand className={compact ? 'w-3 h-3 shrink-0' : 'w-3.5 h-3.5 shrink-0'} />
-          {!compact && <span>Angkat Tangan</span>}
+          {!compact && <span>{tr(lang, 'Angkat Tangan', 'Hand Raised')}</span>}
         </div>
       )}
 
@@ -173,11 +201,11 @@ export const VideoTile: React.FC<VideoTileProps> = ({
         <button
           type="button"
           onClick={onTogglePin}
-          aria-label={pinned ? 'Lepas sematan video' : 'Sematkan video'}
+          aria-label={pinned ? tr(lang, 'Lepas sematan video', 'Unpin video') : tr(lang, 'Sematkan video', 'Pin video')}
           className="absolute top-2 right-2 h-7 px-2 rounded-md bg-slate-900/75 hover:bg-slate-900/90 text-xs text-white inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
         >
           {pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
-          <span>{pinned ? 'Lepas' : 'Pin'}</span>
+          <span>{pinned ? tr(lang, 'Lepas', 'Unpin') : 'Pin'}</span>
         </button>
       )}
 
@@ -186,20 +214,26 @@ export const VideoTile: React.FC<VideoTileProps> = ({
         className={`absolute rounded-md bg-slate-900/75 flex items-center gap-1 font-medium text-white ${
           compact
             ? 'left-1 bottom-1 max-w-[calc(100%-0.5rem)] px-1.5 py-0.5 text-[10px] sm:text-xs'
-            : 'left-2 bottom-2 max-w-[calc(100%-1rem)] px-2 py-1 text-xs gap-1.5'
+            : raiseNameTag
+              ? 'left-2 bottom-[78px] sm:bottom-[92px] xl:bottom-3 short-landscape:bottom-12 max-w-[calc(100%-1rem)] px-2 py-1 text-xs gap-1.5'
+              : 'left-2 bottom-2 max-w-[calc(100%-1rem)] px-2 py-1 text-xs gap-1.5'
         }`}
       >
         {!micOn && <MicOff className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#EF4444] shrink-0" />}
         <span className="truncate">
           {name}
-          {isLocal ? ' (Anda)' : ''}
+          {isLocal ? tr(lang, ' (Anda)', ' (You)') : ''}
         </span>
         {(() => {
           const level = networkQuality === 'very-low' ? 1 : networkQuality === 'low' ? 2 : 3;
           const activeColor =
             level === 1 ? 'bg-[#EF4444]' : level === 2 ? 'bg-amber-400' : 'bg-[#34D399]';
           const label =
-            level === 1 ? 'Sinyal lemah' : level === 2 ? 'Sinyal kurang stabil' : 'Sinyal stabil';
+            level === 1
+              ? tr(lang, 'Sinyal lemah', 'Weak signal')
+              : level === 2
+                ? tr(lang, 'Sinyal kurang stabil', 'Unstable signal')
+                : tr(lang, 'Sinyal stabil', 'Strong signal');
           return (
             <span
               className="inline-flex items-end gap-[1.5px] shrink-0 ml-0.5"
@@ -223,7 +257,7 @@ export const VideoTile: React.FC<VideoTileProps> = ({
           );
         })()}
         {screenSharing && (
-          <Monitor className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#34D399] shrink-0" aria-label="Sedang berbagi layar" />
+          <Monitor className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#34D399] shrink-0" aria-label={tr(lang, 'Sedang berbagi layar', 'Sharing screen')} />
         )}
       </div>
     </div>

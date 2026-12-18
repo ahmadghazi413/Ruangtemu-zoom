@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       app_url:
-        description: 'URL Website Aplikasi (contoh: https://ziiyou.com atau URL Cloud Run)'
+        description: 'URL Website Aplikasi (contoh: https://ziiyou.web.id atau URL Cloud Run)'
         required: false
         default: 'https://ais-pre-alvyl253my2o2xwtsnnj4v-125735184603.asia-southeast1.run.app'
       app_name:
         description: 'Nama Aplikasi Desktop'
         required: false
-        default: 'Zii You'
+        default: ZiiYou
   push:
     branches:
       - main

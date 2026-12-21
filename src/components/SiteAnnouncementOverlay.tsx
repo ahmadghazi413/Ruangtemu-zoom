@@ -11,6 +11,7 @@ interface SiteAnnouncementOverlayProps {
   config: SiteAnnouncementConfig | null;
   isPreview?: boolean;
   onClosePreview?: () => void;
+  isAdminUser?: boolean;
   lang?: AppLang;
 }
 
@@ -22,6 +23,7 @@ export const SiteAnnouncementOverlay: React.FC<SiteAnnouncementOverlayProps> = (
   config,
   isPreview = false,
   onClosePreview,
+  isAdminUser = false,
   lang = 'id',
 }) => {
   const [dismissedSig, setDismissedSig] = useState<string | null>(() => {
@@ -34,6 +36,8 @@ export const SiteAnnouncementOverlay: React.FC<SiteAnnouncementOverlayProps> = (
   });
 
   const activeSig = config ? getNoticeSignature(config) : '';
+  const isFullscreen = config?.displayMode === 'fullscreen';
+  const canDismissQuickly = !isFullscreen || isAdminUser || isPreview;
 
   useEffect(() => {
     if (!isPreview && (!config || !config.enabled)) return;
@@ -41,7 +45,7 @@ export const SiteAnnouncementOverlay: React.FC<SiteAnnouncementOverlayProps> = (
       if (e.key !== 'Escape') return;
       if (isPreview) {
         onClosePreview?.();
-      } else if (config?.displayMode === 'popup') {
+      } else if (canDismissQuickly) {
         try {
           window.sessionStorage.setItem(DISMISSED_NOTICE_KEY, activeSig);
         } catch {
@@ -52,7 +56,7 @@ export const SiteAnnouncementOverlay: React.FC<SiteAnnouncementOverlayProps> = (
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isPreview, config, activeSig, onClosePreview]);
+  }, [isPreview, config, activeSig, canDismissQuickly, onClosePreview]);
 
   if (!config) return null;
 
@@ -82,7 +86,6 @@ export const SiteAnnouncementOverlay: React.FC<SiteAnnouncementOverlayProps> = (
 
   const safeUrl = sanitizeAnnouncementUrl(config.buttonUrl);
   const customBtnLabel = config.buttonText.trim();
-  const isFullscreen = config.displayMode === 'fullscreen';
   const badgeText =
     config.transitionBadgeText.trim() || tr(lang, 'Sementara masih transisi', 'Transition in progress');
   const displayTitle =
@@ -117,16 +120,22 @@ export const SiteAnnouncementOverlay: React.FC<SiteAnnouncementOverlayProps> = (
       } bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-2xl text-slate-900 dark:text-slate-100 space-y-5`}
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Top-right X close button */}
-      <button
-        type="button"
-        onClick={handleDismiss}
-        aria-label={tr(lang, 'Tutup pemberitahuan', 'Close notice')}
-        title={tr(lang, 'Tutup', 'Close')}
-        className="absolute top-3.5 right-3.5 w-8 h-8 rounded-full bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-500 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-white flex items-center justify-center transition-colors cursor-pointer"
-      >
-        <X className="w-4 h-4" />
-      </button>
+      {/* Top-right X close button - only in popup mode or for admin/preview in fullscreen mode */}
+      {canDismissQuickly && (
+        <button
+          type="button"
+          onClick={handleDismiss}
+          aria-label={tr(lang, 'Tutup pemberitahuan', 'Close notice')}
+          title={
+            isAdminUser && isFullscreen
+              ? tr(lang, 'Tutup (Khusus Admin)', 'Close (Admin Only)')
+              : tr(lang, 'Tutup', 'Close')
+          }
+          className="absolute top-3.5 right-3.5 w-8 h-8 rounded-full bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-500 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      )}
 
       {/* Transition Logo Box (RapatOnline <-> Zii You!) */}
       {config.showTransitionLogo && (

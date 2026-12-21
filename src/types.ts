@@ -171,6 +171,17 @@ export interface SiteAnnouncementConfig {
   updatedAt?: number;
 }
 
+export interface AppDownloadsConfig {
+  enabled: boolean;
+  windowsUrl: string;
+  windowsVersion: string;
+  windowsFileSize: string;
+  androidUrl: string;
+  androidVersion: string;
+  androidFileSize: string;
+  updatedAt?: number;
+}
+
 export interface TurnConfig {
   url: string;
   username: string;
@@ -190,6 +201,32 @@ export interface SfuPublicStatus {
   configured: boolean;
   url: string;
   source: 'env' | 'admin' | 'none';
+  authValid?: boolean;
+  authError?: string;
+}
+
+export interface MediaHealthStatus {
+  lastCheckedAt: number;
+  nextCheckAt: number;
+  intervalMs: number;
+  sfu: {
+    configured: boolean;
+    enabled: boolean;
+    source: 'env' | 'admin' | 'none';
+    url: string;
+    healthy: boolean;
+    statusCode: number;
+    error: string;
+  };
+  turn: {
+    configured: boolean;
+    url: string;
+    healthy: boolean;
+    udpOk: boolean;
+    tcpOk: boolean;
+    error: string;
+  };
+  hasIssue: boolean;
 }
 
 export interface UserProfileRecord {

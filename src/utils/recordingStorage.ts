@@ -128,3 +128,124 @@ export function formatRemainingRetention(
   }
   return lang === 'en' ? `${mins}m left` : `Tersisa ${mins} menit`;
 }
+
+const RECORDING_PARTS_STORAGE_KEY = 'ziiyou_recording_parts_v1';
+const RECORDING_DL_COUNTS_STORAGE_KEY = 'ziiyou_recording_dl_counts_v1';
+
+export function getActiveRecordingBrandSlug(): 'ziiyou' | 'rapatonline' {
+  if (typeof window === 'undefined') return 'ziiyou';
+  return window.location.hostname.toLowerCase().includes('rapatonline') ? 'rapatonline' : 'ziiyou';
+}
+
+function readJsonMap(key: string): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        out[k] = Math.floor(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeJsonMap(key: string, map: Record<string, number>): void {
+  try {
+    // Keep the map compact by keeping up to 200 entries
+    const entries = Object.entries(map);
+    const trimmed = entries.length > 200 ? Object.fromEntries(entries.slice(-200)) : map;
+    window.localStorage.setItem(key, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function buildRecordingFilename(params: {
+  roomCode?: string;
+  meetingTitle?: string;
+  createdAt: number;
+  ext: 'mp4' | 'webm';
+  existingFilenames?: string[];
+}): string {
+  const brandSlug = getActiveRecordingBrandSlug();
+  const d = new Date(params.createdAt);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yy = String(d.getFullYear()).slice(-2);
+  // OS filesystems disallow '/', so use '-' (e.g. 11-12-26)
+  const dateStr = `${dd}-${mm}-${yy}`;
+
+  const rawSource = (params.meetingTitle || params.roomCode || 'rapat').trim();
+  const safeTitle =
+    rawSource
+      .replace(/[\\/:*?"<>|]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .slice(0, 60)
+      .trim() || 'rapat';
+
+  const prefix = `${brandSlug} ${dateStr} ${safeTitle}`;
+  const partKey = `${brandSlug}|${dateStr}|${safeTitle.toLowerCase()}`;
+
+  const partsMap = readJsonMap(RECORDING_PARTS_STORAGE_KEY);
+  let maxPart = partsMap[partKey] || 0;
+
+  if (params.existingFilenames && params.existingFilenames.length > 0) {
+    const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const partRegex = new RegExp(`^${escapedPrefix}\\s+Part\\s+(\\d+)\\.`, 'i');
+    for (const existing of params.existingFilenames) {
+      const m = existing.match(partRegex);
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed) && parsed > maxPart) {
+          maxPart = parsed;
+        }
+      }
+    }
+  }
+
+  const nextPart = maxPart + 1;
+  partsMap[partKey] = nextPart;
+  writeJsonMap(RECORDING_PARTS_STORAGE_KEY, partsMap);
+
+  return `${prefix} Part ${nextPart}.${params.ext}`;
+}
+
+export function buildWatermarkedBaseFilename(
+  baseFilename: string,
+  includeLogo: boolean,
+  brandSlug: string,
+): string {
+  if (!includeLogo) return baseFilename;
+  const startsWithBrand = baseFilename.toLowerCase().startsWith(`${brandSlug.toLowerCase()} `);
+  const suffix = startsWithBrand ? '-watermark' : `-${brandSlug}`;
+  return baseFilename.replace(/(\.[^.]+)$/, `${suffix}$1`);
+}
+
+export function getRecordingDownloadCount(dlKey: string): number {
+  const counts = readJsonMap(RECORDING_DL_COUNTS_STORAGE_KEY);
+  return counts[dlKey] || 0;
+}
+
+export function incrementRecordingDownloadCount(dlKey: string): number {
+  const counts = readJsonMap(RECORDING_DL_COUNTS_STORAGE_KEY);
+  const next = (counts[dlKey] || 0) + 1;
+  counts[dlKey] = next;
+  writeJsonMap(RECORDING_DL_COUNTS_STORAGE_KEY, counts);
+  return next;
+}
+
+export function formatIndexedDownloadFilename(baseFilename: string, previousCount: number): string {
+  if (previousCount <= 0) return baseFilename;
+  const copyIndex = previousCount + 1;
+  if (/\.[^.]+$/.test(baseFilename)) {
+    return baseFilename.replace(/(\.[^.]+)$/, ` (${copyIndex})$1`);
+  }
+  return `${baseFilename} (${copyIndex})`;
+}
+

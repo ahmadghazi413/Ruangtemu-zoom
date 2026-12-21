@@ -29,9 +29,17 @@ import {
   Link2,
   Maximize2,
   PanelTop,
+  Download,
+  Monitor,
+  Smartphone,
+  Upload,
+  Trash2,
+  AlertCircle,
 } from 'lucide-react';
 import type {
+  AppDownloadsConfig,
   DomainTransitionConfig,
+  MediaHealthStatus,
   MeetingRecord,
   SfuConfig,
   SiteAnnouncementConfig,
@@ -40,19 +48,25 @@ import type {
 } from '../types';
 import {
   auth,
+  DEFAULT_APP_DOWNLOADS,
   DEFAULT_DOMAIN_TRANSITION,
   DEFAULT_SITE_ANNOUNCEMENT,
+  deleteInstallerFromFirebaseStorage,
   fetchAllActiveMeetings,
   fetchAnalyticsMeetings,
   fetchAnalyticsUsers,
+  fetchAppDownloadsConfig,
   fetchDomainTransitionConfig,
   fetchSfuServerConfig,
   fetchSiteAnnouncementConfig,
   fetchTurnServerConfig,
+  isFirebaseStorageUrl,
+  saveAppDownloadsConfig,
   saveDomainTransitionConfig,
   saveSfuServerConfig,
   saveSiteAnnouncementConfig,
   saveTurnServerConfig,
+  uploadInstallerToFirebaseStorage,
 } from '../firebase';
 import type { DomainTransitionPreviewMode } from './DomainTransitionOverlay';
 import { ZiiYouLogo } from './ZiiYouLogo';
@@ -67,6 +81,8 @@ interface AdminModalProps {
   onPreviewTransition?: (mode: DomainTransitionPreviewMode, draftConfig: DomainTransitionConfig) => void;
   onAnnouncementSaved?: (config: SiteAnnouncementConfig) => void;
   onPreviewAnnouncement?: (draftConfig: SiteAnnouncementConfig) => void;
+  onDownloadsSaved?: (config: AppDownloadsConfig) => void;
+  onMediaHealthChange?: (hasIssue: boolean) => void;
   lang?: AppLang;
 }
 
@@ -150,9 +166,11 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   onPreviewTransition,
   onAnnouncementSaved,
   onPreviewAnnouncement,
+  onDownloadsSaved,
+  onMediaHealthChange,
   lang = 'id',
 }) => {
-  const [activeTab, setActiveTab] = useState<'analytics' | 'announcement' | 'settings'>('analytics');
+  const [activeTab, setActiveTab] = useState<'analytics' | 'announcement' | 'downloads' | 'settings'>('analytics');
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [analyticsMeetings, setAnalyticsMeetings] = useState<MeetingRecord[]>([]);
   const [analyticsUsers, setAnalyticsUsers] = useState<UserProfileRecord[]>([]);
@@ -168,6 +186,488 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   const [transitionConfig, setTransitionConfig] = useState<DomainTransitionConfig>(DEFAULT_DOMAIN_TRANSITION);
   const [transitionSaving, setTransitionSaving] = useState(false);
   const [transitionFeedback, setTransitionFeedback] = useState<string | null>(null);
+
+  // App Downloads state (direct file upload or external link)
+  const [downloadsConfig, setDownloadsConfig] = useState<AppDownloadsConfig>(DEFAULT_APP_DOWNLOADS);
+  const downloadsDirtyRef = React.useRef(false);
+  const transitionDirtyRef = React.useRef(false);
+  const [downloadsSaving, setDownloadsSaving] = useState(false);
+  const [downloadsFeedback, setDownloadsFeedback] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    message: string;
+  } | null>(null);
+  const [installerStatus, setInstallerStatus] = useState<{
+    windows: {
+      exists: boolean;
+      permanent?: boolean;
+      fileName: string;
+      sizeLabel: string;
+      version: string;
+      uploadedAt: number;
+      downloadPath: string;
+    };
+    android: {
+      exists: boolean;
+      permanent?: boolean;
+      fileName: string;
+      sizeLabel: string;
+      version: string;
+      uploadedAt: number;
+      downloadPath: string;
+    };
+  }>({
+    windows: {
+      exists: false,
+      permanent: false,
+      fileName: '',
+      sizeLabel: '',
+      version: 'v1.0.0',
+      uploadedAt: 0,
+      downloadPath: '',
+    },
+    android: {
+      exists: false,
+      permanent: false,
+      fileName: '',
+      sizeLabel: '',
+      version: 'v1.0.0',
+      uploadedAt: 0,
+      downloadPath: '',
+    },
+  });
+  const [uploadingPlatform, setUploadingPlatform] = useState<'windows' | 'android' | null>(null);
+  const [uploadProgress, setUploadProgress] = useState(0);
+
+  const loadInstallerStatus = async () => {
+    try {
+      const res = await fetch('/api/installers/status');
+      const data = await res.json();
+      if (data && data.windows && data.android) {
+        setInstallerStatus({ windows: data.windows, android: data.android });
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const normalizeDownloadUrl = (raw?: string | null): string => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('/api/')) return trimmed;
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}([/?#].*)?$/.test(trimmed)) {
+      return `https://${trimmed}`;
+    }
+    throw new Error(
+      tr(
+        lang,
+        `Format link download tidak valid: "${trimmed}". Gunakan https://... atau nama domain yang valid.`,
+        `Invalid download link format: "${trimmed}". Use https://... or a valid domain.`,
+      ),
+    );
+  };
+
+  const isExternalDownloadUrl = (url?: string | null) =>
+    Boolean(
+      url &&
+        !isFirebaseStorageUrl(url) &&
+        (/^https?:\/\/.+/i.test(url.trim()) ||
+          /^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}([/?#].*)?$/.test(url.trim())),
+    );
+
+  const buildSyncedDownloadsConfig = (
+    base: AppDownloadsConfig,
+    status: typeof installerStatus,
+    overrides?: Partial<AppDownloadsConfig>,
+  ): AppDownloadsConfig => {
+    const normWin = normalizeDownloadUrl(base.windowsUrl);
+    const normAnd = normalizeDownloadUrl(base.androidUrl);
+    const winCloud = isFirebaseStorageUrl(normWin);
+    const winExternal = isExternalDownloadUrl(normWin);
+    const andCloud = isFirebaseStorageUrl(normAnd);
+    const andExternal = isExternalDownloadUrl(normAnd);
+    return {
+      ...base,
+      windowsUrl:
+        winCloud || winExternal
+          ? normWin
+          : status.windows.exists
+            ? '/api/installers/windows/download'
+            : '',
+      windowsFileSize:
+        winCloud || winExternal
+          ? base.windowsFileSize
+          : status.windows.exists
+            ? status.windows.sizeLabel
+            : '',
+      androidUrl:
+        andCloud || andExternal
+          ? normAnd
+          : status.android.exists
+            ? '/api/installers/android/download'
+            : '',
+      androidFileSize:
+        andCloud || andExternal
+          ? base.androidFileSize
+          : status.android.exists
+            ? status.android.sizeLabel
+            : '',
+      ...overrides,
+    };
+  };
+
+  const handleSaveDownloads = async () => {
+    setDownloadsSaving(true);
+    setDownloadsFeedback(null);
+    try {
+      const synced = buildSyncedDownloadsConfig(downloadsConfig, installerStatus);
+      const saved = await saveAppDownloadsConfig(synced);
+      downloadsDirtyRef.current = false;
+      setDownloadsConfig(saved);
+      onDownloadsSaved?.(saved);
+      setDownloadsFeedback({
+        tone: 'success',
+        message: tr(
+          lang,
+          'Konfigurasi unduhan aplikasi berhasil disimpan!',
+          'App downloads configuration successfully saved!',
+        ),
+      });
+    } catch (err) {
+      setDownloadsFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : tr(lang, 'Gagal menyimpan konfigurasi.', 'Failed to save configuration.'),
+      });
+    } finally {
+      setDownloadsSaving(false);
+    }
+  };
+
+  const hasValidInstallerMagicBytes = async (
+    platform: 'windows' | 'android',
+    file: File,
+  ): Promise<boolean> => {
+    try {
+      const buf = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+      if (buf.length < 2) return false;
+      if (platform === 'windows') {
+        return buf[0] === 0x4d && buf[1] === 0x5a; // MZ
+      }
+      return buf[0] === 0x50 && buf[1] === 0x4b; // PK
+    } catch {
+      return false;
+    }
+  };
+
+  const handleUploadInstaller = async (platform: 'windows' | 'android', file: File) => {
+    const requiredExt = platform === 'windows' ? '.exe' : '.apk';
+    if (!file.name.toLowerCase().endsWith(requiredExt)) {
+      setDownloadsFeedback({
+        tone: 'error',
+        message:
+          platform === 'windows'
+            ? tr(
+                lang,
+                'Hanya file berekstensi .exe yang diperbolehkan untuk Windows.',
+                'Only .exe files are allowed for Windows.',
+              )
+            : tr(
+                lang,
+                'Hanya file berekstensi .apk yang diperbolehkan untuk Android.',
+                'Only .apk files are allowed for Android.',
+              ),
+      });
+      return;
+    }
+    if (file.size > 250 * 1024 * 1024) {
+      setDownloadsFeedback({
+        tone: 'error',
+        message: tr(lang, 'Ukuran file maksimal 250 MB.', 'Maximum file size is 250 MB.'),
+      });
+      return;
+    }
+    const validSignature = await hasValidInstallerMagicBytes(platform, file);
+    if (!validSignature) {
+      setDownloadsFeedback({
+        tone: 'error',
+        message:
+          platform === 'windows'
+            ? tr(
+                lang,
+                'Isi file tidak sesuai format executable Windows (.exe).',
+                'File content is not a valid Windows executable (.exe).',
+              )
+            : tr(
+                lang,
+                'Isi file tidak sesuai format paket Android (.apk).',
+                'File content is not a valid Android package (.apk).',
+              ),
+      });
+      return;
+    }
+
+    setUploadingPlatform(platform);
+    setUploadProgress(0);
+    setDownloadsFeedback(null);
+
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        throw new Error(tr(lang, 'Sesi login Admin tidak ditemukan.', 'Admin login session not found.'));
+      }
+      const version =
+        platform === 'windows'
+          ? downloadsConfig.windowsVersion.trim() || 'v1.0.0'
+          : downloadsConfig.androidVersion.trim() || 'v1.0.0';
+
+      // 1. Try permanent Firebase Storage upload first (survives every republish & restart)
+      let storageErrorMessage = '';
+      try {
+        const uploaded = await uploadInstallerToFirebaseStorage(platform, file, setUploadProgress);
+        const overrides: Partial<AppDownloadsConfig> =
+          platform === 'windows'
+            ? {
+                windowsUrl: uploaded.downloadUrl,
+                windowsFileSize: uploaded.sizeLabel,
+                windowsVersion: version,
+              }
+            : {
+                androidUrl: uploaded.downloadUrl,
+                androidFileSize: uploaded.sizeLabel,
+                androidVersion: version,
+              };
+        const nextCfg = buildSyncedDownloadsConfig(downloadsConfig, installerStatus, overrides);
+        const saved = await saveAppDownloadsConfig(nextCfg);
+        downloadsDirtyRef.current = false;
+        setDownloadsConfig(saved);
+        onDownloadsSaved?.(saved);
+        setDownloadsFeedback({
+          tone: 'success',
+          message: tr(
+            lang,
+            `File ${uploaded.fileName} (${uploaded.sizeLabel}) berhasil disimpan secara PERMANEN di Firebase Storage! Tetap aman walau di-publish ulang dan otomatis sinkron ke RapatOnline & Zii You!.`,
+            `${uploaded.fileName} (${uploaded.sizeLabel}) is now stored PERMANENTLY in Firebase Storage and will persist across republishes.`,
+          ),
+        });
+        return;
+      } catch (storageErr) {
+        storageErrorMessage = storageErr instanceof Error ? storageErr.message : String(storageErr);
+        setUploadProgress(0);
+      }
+
+      // 2. Graceful fallback to Express server disk if Firebase Storage isn't activated yet
+      const result = await new Promise<{
+        ok?: boolean;
+        error?: string;
+        status?: typeof installerStatus;
+        file?: { fileName: string; sizeLabel: string; version: string };
+      }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/api/admin/installers/${platform}`);
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+        xhr.setRequestHeader('X-App-Version', version);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            setUploadProgress(Math.round((ev.loaded / ev.total) * 100));
+          }
+        };
+        xhr.onload = () => {
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}');
+            if (xhr.status >= 200 && xhr.status < 300 && parsed.ok) {
+              resolve(parsed);
+            } else {
+              reject(new Error(parsed.error || tr(lang, 'Upload gagal.', 'Upload failed.')));
+            }
+          } catch {
+            reject(new Error(tr(lang, 'Respons server tidak valid.', 'Invalid server response.')));
+          }
+        };
+        xhr.onerror = () =>
+          reject(
+            new Error(
+              tr(
+                lang,
+                'Koneksi terputus saat mengunggah file.',
+                'Connection lost while uploading.',
+              ),
+            ),
+          );
+        xhr.send(file);
+      });
+
+      if (result.status) {
+        setInstallerStatus(result.status);
+        const overrides: Partial<AppDownloadsConfig> =
+          platform === 'windows'
+            ? {
+                windowsUrl: result.status.windows.exists ? '/api/installers/windows/download' : '',
+                windowsFileSize: result.status.windows.exists ? result.status.windows.sizeLabel : '',
+                windowsVersion: version,
+              }
+            : {
+                androidUrl: result.status.android.exists ? '/api/installers/android/download' : '',
+                androidFileSize: result.status.android.exists ? result.status.android.sizeLabel : '',
+                androidVersion: version,
+              };
+        const nextCfg = buildSyncedDownloadsConfig(downloadsConfig, result.status, overrides);
+        const saved = await saveAppDownloadsConfig(nextCfg);
+        setDownloadsConfig(saved);
+        onDownloadsSaved?.(saved);
+      }
+
+      const needsBucketHint =
+        /404|not found|bucket|unauthorized|permission|retry-limit/i.test(storageErrorMessage);
+      setDownloadsFeedback({
+        tone: 'warning',
+        message: needsBucketHint
+          ? tr(
+              lang,
+              `File ${result.file?.fileName || file.name} (${result.file?.sizeLabel || ''}) tersimpan SEMENTARA di server. Agar permanen walau di-publish ulang, aktifkan Firebase Storage di Firebase Console proyek ziiyou-app (menu Storage → Get Started) lalu unggah ulang, atau taruh file di folder public/downloads/ sebelum publish.`,
+              `${result.file?.fileName || file.name} (${result.file?.sizeLabel || ''}) is stored TEMPORARILY on the server. Enable Firebase Storage in Firebase Console (project ziiyou-app) and re-upload—or place the file in public/downloads/ before publishing—to make it permanent.`,
+            )
+          : tr(
+              lang,
+              `File ${result.file?.fileName || file.name} (${result.file?.sizeLabel || ''}) tersimpan sementara di server (${storageErrorMessage || 'Firebase Storage belum tersedia'}).`,
+              `${result.file?.fileName || file.name} (${result.file?.sizeLabel || ''}) is stored temporarily on the server.`,
+            ),
+      });
+    } catch (err) {
+      setDownloadsFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error ? err.message : tr(lang, 'Gagal mengunggah file.', 'Failed to upload file.'),
+      });
+    } finally {
+      setUploadingPlatform(null);
+      setUploadProgress(0);
+    }
+  };
+
+  const handleDeleteInstaller = async (platform: 'windows' | 'android') => {
+    setDownloadsFeedback(null);
+    const currentUrl =
+      platform === 'windows' ? downloadsConfig.windowsUrl : downloadsConfig.androidUrl;
+    const isCloud = isFirebaseStorageUrl(currentUrl);
+    const isExternal = isExternalDownloadUrl(currentUrl);
+    const isServerPermanent = Boolean(installerStatus[platform].permanent);
+
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        throw new Error(tr(lang, 'Sesi login Admin tidak ditemukan.', 'Admin login session not found.'));
+      }
+
+      if (isExternal) {
+        const overrides: Partial<AppDownloadsConfig> =
+          platform === 'windows'
+            ? { windowsUrl: '', windowsFileSize: '' }
+            : { androidUrl: '', androidFileSize: '' };
+        const nextCfg = buildSyncedDownloadsConfig(downloadsConfig, installerStatus, overrides);
+        const saved = await saveAppDownloadsConfig(nextCfg);
+        setDownloadsConfig(saved);
+        onDownloadsSaved?.(saved);
+        setDownloadsFeedback({
+          tone: 'success',
+          message: tr(
+            lang,
+            platform === 'windows'
+              ? 'Link download Windows (.exe) berhasil dihapus.'
+              : 'Link download Android (.apk) berhasil dihapus.',
+            platform === 'windows'
+              ? 'Windows (.exe) download link removed.'
+              : 'Android (.apk) download link removed.',
+          ),
+        });
+        return;
+      }
+
+      if (isCloud) {
+        try {
+          await deleteInstallerFromFirebaseStorage(platform);
+        } catch (err) {
+          const code = (err as { code?: string })?.code || '';
+          if (code !== 'storage/object-not-found') {
+            throw err;
+          }
+        }
+        const overrides: Partial<AppDownloadsConfig> =
+          platform === 'windows'
+            ? { windowsUrl: '', windowsFileSize: '' }
+            : { androidUrl: '', androidFileSize: '' };
+        const nextCfg = buildSyncedDownloadsConfig(downloadsConfig, installerStatus, overrides);
+        const saved = await saveAppDownloadsConfig(nextCfg);
+        setDownloadsConfig(saved);
+        onDownloadsSaved?.(saved);
+        setDownloadsFeedback({
+          tone: 'success',
+          message: tr(
+            lang,
+            platform === 'windows'
+              ? 'File Windows (.exe) permanen di Firebase Storage berhasil dihapus.'
+              : 'File Android (.apk) permanen di Firebase Storage berhasil dihapus.',
+            platform === 'windows'
+              ? 'Permanent Windows (.exe) file deleted from Firebase Storage.'
+              : 'Permanent Android (.apk) file deleted from Firebase Storage.',
+          ),
+        });
+        return;
+      }
+
+      if (isServerPermanent) {
+        setDownloadsFeedback({
+          tone: 'warning',
+          message: tr(
+            lang,
+            'File ini berada di folder permanen proyek (public/downloads/). Hapus langsung dari folder proyek sebelum publish ulang jika ingin menggantinya.',
+            'This file lives in public/downloads/ inside the project. Remove it from the project folder before republishing.',
+          ),
+        });
+        return;
+      }
+
+      const res = await fetch(`/api/admin/installers/${platform}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || tr(lang, 'Gagal menghapus file.', 'Failed to delete file.'));
+      }
+      if (data.status) {
+        setInstallerStatus(data.status);
+        const overrides: Partial<AppDownloadsConfig> =
+          platform === 'windows'
+            ? { windowsUrl: '', windowsFileSize: '' }
+            : { androidUrl: '', androidFileSize: '' };
+        const nextCfg = buildSyncedDownloadsConfig(downloadsConfig, data.status, overrides);
+        const saved = await saveAppDownloadsConfig(nextCfg);
+        setDownloadsConfig(saved);
+        onDownloadsSaved?.(saved);
+      }
+      setDownloadsFeedback({
+        tone: 'success',
+        message: tr(
+          lang,
+          platform === 'windows'
+            ? 'File Windows (.exe) berhasil dihapus.'
+            : 'File Android (.apk) berhasil dihapus.',
+          platform === 'windows' ? 'Windows (.exe) file deleted.' : 'Android (.apk) file deleted.',
+        ),
+      });
+    } catch (err) {
+      setDownloadsFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error ? err.message : tr(lang, 'Gagal menghapus file.', 'Failed to delete file.'),
+      });
+    }
+  };
 
   // Website Announcement state
   const [announcementConfig, setAnnouncementConfig] = useState<SiteAnnouncementConfig>(
@@ -196,11 +696,53 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   const [sfuApiSecret, setSfuApiSecret] = useState('');
   const [sfuHasStoredSecret, setSfuHasStoredSecret] = useState(false);
   const [sfuSource, setSfuSource] = useState<'env' | 'admin' | 'none'>('none');
+  const [sfuAuthWarning, setSfuAuthWarning] = useState<string | null>(null);
   const [showSfuSecret, setShowSfuSecret] = useState(false);
   const [sfuSaving, setSfuSaving] = useState(false);
   const [testingSfu, setTestingSfu] = useState(false);
   const [sfuTestResult, setSfuTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [sfuSavedFeedback, setSfuSavedFeedback] = useState<string | null>(null);
+  const [mediaHealth, setMediaHealth] = useState<MediaHealthStatus | null>(null);
+  const [mediaHealthRefreshing, setMediaHealthRefreshing] = useState(false);
+
+  const loadMediaHealth = async () => {
+    try {
+      const res = await fetch('/api/server/media-health', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as { ok?: boolean; health?: MediaHealthStatus };
+      const health = data?.health;
+      if (!health) return;
+      setMediaHealth(health);
+      onMediaHealthChange?.(Boolean(health.hasIssue));
+    } catch {
+      // ignore transient network errors
+    }
+  };
+
+  const handleRefreshMediaHealth = async () => {
+    setMediaHealthRefreshing(true);
+    try {
+      const token = await auth.currentUser?.getIdToken().catch(() => '');
+      const res = token
+        ? await fetch('/api/admin/media-health/refresh', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          })
+        : await fetch('/api/server/media-health', { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as { ok?: boolean; health?: MediaHealthStatus };
+        const health = data?.health;
+        if (health) {
+          setMediaHealth(health);
+          onMediaHealthChange?.(Boolean(health.hasIssue));
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      setMediaHealthRefreshing(false);
+    }
+  };
 
   const pollLiveServerStats = async () => {
     try {
@@ -343,12 +885,22 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   useEffect(() => {
     if (open) {
       void loadAll();
-      void fetchDomainTransitionConfig().then((cfg) => {
-        if (cfg) setTransitionConfig(cfg);
-      });
-      void fetchSiteAnnouncementConfig().then((cfg) => {
-        if (cfg && !announcementDirtyRef.current) setAnnouncementConfig(cfg);
-      });
+      void fetchDomainTransitionConfig()
+        .then((cfg) => {
+          if (cfg && !transitionDirtyRef.current) setTransitionConfig(cfg);
+        })
+        .catch(() => undefined);
+      void fetchSiteAnnouncementConfig()
+        .then((cfg) => {
+          if (cfg && !announcementDirtyRef.current) setAnnouncementConfig(cfg);
+        })
+        .catch(() => undefined);
+      void fetchAppDownloadsConfig()
+        .then((cfg) => {
+          if (cfg && !downloadsDirtyRef.current) setDownloadsConfig(cfg);
+        })
+        .catch(() => undefined);
+      void loadInstallerStatus();
       // Load permanent TURN config from Firestore first, fallback to server / localStorage
       void (async () => {
         try {
@@ -404,13 +956,34 @@ export const AdminModal: React.FC<AdminModalProps> = ({
             source?: 'env' | 'admin' | 'none';
           } | null = null;
 
-          if (token) {
-            const res = await fetch('/api/admin/livekit-config', {
-              headers: { Authorization: `Bearer ${token}` },
-            }).catch(() => null);
-            if (res && res.ok) {
-              serverSfu = await res.json();
-            }
+          const [adminSfuRes, publicSfuRes] = await Promise.all([
+            token
+              ? fetch('/api/admin/livekit-config', {
+                  headers: { Authorization: `Bearer ${token}` },
+                }).catch(() => null)
+              : Promise.resolve(null),
+            fetch('/api/livekit/status').catch(() => null),
+          ]);
+          if (adminSfuRes && adminSfuRes.ok) {
+            serverSfu = await adminSfuRes.json();
+          }
+          const publicSfu =
+            publicSfuRes && publicSfuRes.ok
+              ? ((await publicSfuRes.json().catch(() => null)) as {
+                  authValid?: boolean;
+                  authError?: string;
+                } | null)
+              : null;
+          if (publicSfu?.authValid === false) {
+            setSfuAuthWarning(
+              tr(
+                lang,
+                `Kredensial LiveKit aktif ditolak server LiveKit (${publicSfu.authError || '401 invalid token'}). Perbarui LIVEKIT_API_KEY & LIVEKIT_API_SECRET di Settings → Secrets atau simpan kunci baru di form ini.`,
+                `Active LiveKit credentials were rejected by LiveKit server (${publicSfu.authError || '401 invalid token'}). Update LIVEKIT_API_KEY & LIVEKIT_API_SECRET in Secrets or save valid keys below.`,
+              ),
+            );
+          } else {
+            setSfuAuthWarning(null);
           }
 
           if (firestoreSfu && (firestoreSfu.url || firestoreSfu.apiKey || firestoreSfu.apiSecret)) {
@@ -432,6 +1005,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({
           // ignore
         }
       })();
+      void loadMediaHealth();
     }
   }, [open]);
 
@@ -473,7 +1047,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({
       const apiData = (await apiRes.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
-        status?: { source?: 'env' | 'admin' | 'none'; enabled?: boolean };
+        status?: { source?: 'env' | 'admin' | 'none'; enabled?: boolean; authValid?: boolean; authError?: string };
       };
       if (!apiRes.ok || !apiData.ok) {
         throw new Error(apiData.error || 'Gagal memperbarui konfigurasi LiveKit di server.');
@@ -488,15 +1062,31 @@ export const AdminModal: React.FC<AdminModalProps> = ({
         });
       }
 
+      const authFailed = nextEnabled && apiData.status?.authValid === false;
       setSfuEnabled(nextEnabled);
       setSfuHasStoredSecret(Boolean(cleanSecret || sfuHasStoredSecret));
       setSfuSource(apiData.status?.source || 'admin');
-      setSfuSavedFeedback(
-        nextEnabled
-          ? '✓ LiveKit SFU aktif & tersimpan permanen! Rapat besar sekarang otomatis melewati jalur SFU.'
-          : '✓ Mode LiveKit SFU dinonaktifkan. Rapat kembali menggunakan jalur P2P WebRTC Mesh.',
-      );
+      if (authFailed) {
+        setSfuAuthWarning(
+          tr(
+            lang,
+            `Kredensial LiveKit ditolak server LiveKit (${apiData.status?.authError || '401 invalid token'}). Periksa Settings → Keys di cloud.livekit.io lalu simpan kunci yang cocok.`,
+            `LiveKit credentials were rejected by LiveKit server (${apiData.status?.authError || '401 invalid token'}). Check Settings → Keys in cloud.livekit.io and save the matching pair.`,
+          ),
+        );
+        setSfuSavedFeedback(
+          `✗ Konfigurasi tersimpan, tetapi DITOLAK LiveKit Cloud (${apiData.status?.authError || '401 invalid token'}). Periksa kembali API Key & API Secret!`,
+        );
+      } else {
+        setSfuAuthWarning(null);
+        setSfuSavedFeedback(
+          nextEnabled
+            ? '✓ LiveKit SFU aktif & tersimpan permanen! Rapat sekarang otomatis melewati jalur SFU.'
+            : '✓ Mode LiveKit SFU dinonaktifkan. Rapat kembali menggunakan jalur P2P WebRTC Mesh.',
+        );
+      }
       void loadAll(true);
+      void loadMediaHealth();
       setTimeout(() => setSfuSavedFeedback(null), 6000);
     } catch (err) {
       setSfuSavedFeedback(err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi LiveKit SFU.');
@@ -529,16 +1119,28 @@ export const AdminModal: React.FC<AdminModalProps> = ({
         ok?: boolean;
         tokenIssued?: boolean;
         reachable?: boolean;
+        tokenAccepted?: boolean;
+        authRejected?: boolean;
+        statusCode?: number;
+        errorDetail?: string;
         error?: string;
       };
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Uji koneksi LiveKit gagal.');
       }
+      const isOk = Boolean(data.tokenIssued && data.tokenAccepted);
+      if (isOk) {
+        setSfuAuthWarning(null);
+      }
       setSfuTestResult({
-        success: Boolean(data.tokenIssued && data.reachable),
-        message: data.reachable
-          ? '✓ Sukses! Token JWT LiveKit valid dan server LiveKit Cloud merespons online. Siap diaktifkan!'
-          : 'Token JWT berhasil dibuat, tetapi server URL LiveKit belum merespons. Periksa kembali alamat wss://...',
+        success: isOk,
+        message: isOk
+          ? '✓ Sukses! Token JWT diterima LiveKit Cloud dan server SFU aktif siap dipakai!'
+          : data.authRejected
+            ? `✗ Server LiveKit merespons, tetapi API Key / API Secret DITOLAK (${data.statusCode || 401} ${data.errorDetail || 'invalid token'}). Periksa Settings → Keys di cloud.livekit.io lalu update di Secrets atau form ini.`
+            : data.reachable
+              ? `✗ Server merespons (${data.statusCode || 'error'}), belum menerima token (${data.errorDetail || 'cek konfigurasi'}).`
+              : '✗ Token JWT berhasil dibuat, tetapi server URL LiveKit belum merespons. Periksa kembali alamat wss://...',
       });
     } catch (err) {
       setSfuTestResult({
@@ -593,22 +1195,21 @@ export const AdminModal: React.FC<AdminModalProps> = ({
         ? turnUrl.split(',').map((u) => u.trim()).filter(Boolean)
         : [turnUrl.trim()];
 
-      const expandedUrls: string[] = [];
+      const expandedSet = new Set<string>();
       for (const raw of rawUrls) {
         let clean = raw;
         if (!clean.startsWith('turn:') && !clean.startsWith('turns:') && !clean.startsWith('stun:')) {
           clean = `turn:${clean}`;
         }
-        expandedUrls.push(clean);
+        expandedSet.add(clean);
         if (clean.startsWith('turn:') && !clean.includes('transport=')) {
+          expandedSet.add(`${clean}?transport=tcp`);
           if (clean.includes(':443')) {
-            expandedUrls.push(`${clean}?transport=tcp`);
-            expandedUrls.push(clean.replace('turn:', 'turns:') + '?transport=tcp');
-          } else if (clean.includes(':80')) {
-            expandedUrls.push(`${clean}?transport=tcp`);
+            expandedSet.add(`${clean.replace('turn:', 'turns:')}?transport=tcp`);
           }
         }
       }
+      const expandedUrls = Array.from(expandedSet);
 
       const testConfig: RTCConfiguration = {
         iceServers: [
@@ -679,6 +1280,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({
         ...transitionConfig,
         startedAt: transitionConfig.enabled ? transitionConfig.startedAt || Date.now() : Date.now(),
       });
+      transitionDirtyRef.current = false;
       setTransitionConfig(saved);
       onTransitionSaved?.(saved);
       setTransitionFeedback(
@@ -933,50 +1535,523 @@ export const AdminModal: React.FC<AdminModalProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800">
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800">
             <button
               type="button"
               onClick={() => setActiveTab('analytics')}
-              className={`h-8 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer truncate ${
+              className={`h-8 px-2 rounded-lg text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer truncate ${
                 activeTab === 'analytics'
                   ? 'bg-white dark:bg-zinc-800 text-[#6D5CE7] dark:text-[#A78BFA] shadow-xs'
                   : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               <BarChart3 className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{tr(lang, 'Statistik & Analytics', 'Analytics')}</span>
+              <span className="truncate">{tr(lang, 'Analytics', 'Analytics')}</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('announcement')}
-              className={`h-8 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer truncate ${
+              className={`h-8 px-2 rounded-lg text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer truncate ${
                 activeTab === 'announcement'
                   ? 'bg-white dark:bg-zinc-800 text-[#6D5CE7] dark:text-[#A78BFA] shadow-xs'
                   : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               <Megaphone className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{tr(lang, 'Pengumuman Web', 'Site Notice')}</span>
+              <span className="truncate">{tr(lang, 'Pengumuman', 'Notice')}</span>
               {announcementConfig.enabled && (
                 <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] shrink-0" aria-hidden="true" />
               )}
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('downloads')}
+              className={`h-8 px-2 rounded-lg text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer truncate ${
+                activeTab === 'downloads'
+                  ? 'bg-white dark:bg-zinc-800 text-[#6D5CE7] dark:text-[#A78BFA] shadow-xs'
+                  : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{tr(lang, 'Unduhan', 'Downloads')}</span>
+              {downloadsConfig.enabled && (
+                <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] shrink-0" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('settings')}
-              className={`h-8 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer truncate ${
+              className={`relative h-8 px-2 rounded-lg text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer truncate ${
                 activeTab === 'settings'
                   ? 'bg-white dark:bg-zinc-800 text-[#6D5CE7] dark:text-[#A78BFA] shadow-xs'
                   : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               <Server className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{tr(lang, 'Server & Ruang', 'Server & Rooms')} ({activeMeetings.length})</span>
+              <span className="truncate">{tr(lang, 'Server', 'Server')} ({activeMeetings.length})</span>
+              {mediaHealth?.hasIssue && (
+                <span
+                  aria-label={tr(lang, 'Ada kendala SFU atau TURN', 'SFU or TURN issue')}
+                  className="w-4 h-4 rounded-full bg-red-600 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0"
+                >
+                  !
+                </span>
+              )}
             </button>
           </div>
         </div>
 
         <div className="p-4 sm:p-5 space-y-4">
+          {activeTab === 'downloads' && (() => {
+            const winCloud = isFirebaseStorageUrl(downloadsConfig.windowsUrl);
+            const winExternal = isExternalDownloadUrl(downloadsConfig.windowsUrl);
+            const winExists = winCloud || winExternal || installerStatus.windows.exists;
+            const winPermanent = winCloud || winExternal || Boolean(installerStatus.windows.permanent);
+            const winFileName = winCloud
+              ? 'ZiiYou-Setup.exe'
+              : winExternal
+                ? downloadsConfig.windowsUrl
+                : installerStatus.windows.fileName || 'ZiiYou-Setup.exe';
+            const winSizeLabel =
+              winCloud || winExternal
+                ? downloadsConfig.windowsFileSize || ''
+                : installerStatus.windows.sizeLabel || '';
+            const winSourceLabel = winCloud
+              ? tr(lang, 'Firebase Storage · Permanen', 'Firebase Storage · Permanent')
+              : winExternal
+                ? tr(lang, 'Link Eksternal · Permanen', 'External Link · Permanent')
+                : installerStatus.windows.permanent
+                  ? tr(lang, 'public/downloads · Permanen', 'public/downloads · Permanent')
+                  : tr(lang, 'Sementara di server', 'Temporary on server');
+
+            const andCloud = isFirebaseStorageUrl(downloadsConfig.androidUrl);
+            const andExternal = isExternalDownloadUrl(downloadsConfig.androidUrl);
+            const andExists = andCloud || andExternal || installerStatus.android.exists;
+            const andPermanent = andCloud || andExternal || Boolean(installerStatus.android.permanent);
+            const andFileName = andCloud
+              ? 'ZiiYou-App.apk'
+              : andExternal
+                ? downloadsConfig.androidUrl
+                : installerStatus.android.fileName || 'ZiiYou-App.apk';
+            const andSizeLabel =
+              andCloud || andExternal
+                ? downloadsConfig.androidFileSize || ''
+                : installerStatus.android.sizeLabel || '';
+            const andSourceLabel = andCloud
+              ? tr(lang, 'Firebase Storage · Permanen', 'Firebase Storage · Permanent')
+              : andExternal
+                ? tr(lang, 'Link Eksternal · Permanen', 'External Link · Permanent')
+                : installerStatus.android.permanent
+                  ? tr(lang, 'public/downloads · Permanen', 'public/downloads · Permanent')
+                  : tr(lang, 'Sementara di server', 'Temporary on server');
+
+            return (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/40 dark:bg-violet-950/25 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-[#6D5CE7]/15 text-[#6D5CE7] dark:text-[#A78BFA] flex items-center justify-center shrink-0">
+                        <Download className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {tr(
+                            lang,
+                            'Download Aplikasi (Link Eksternal / Upload File)',
+                            'App Installers (External Link / File Upload)',
+                          )}
+                        </h3>
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                          {tr(
+                            lang,
+                            'Tempel link download langsung (GitHub Releases / Google Drive) agar permanen, atau unggah file .exe/.apk sementara ke server.',
+                            'Paste a direct download link (GitHub Releases / Google Drive) for permanent availability, or upload a temporary .exe/.apk file to the server.',
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                    <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={downloadsConfig.enabled}
+                        onChange={(e) => {
+                          downloadsDirtyRef.current = true;
+                          setDownloadsConfig((prev) => ({ ...prev, enabled: e.target.checked }));
+                        }}
+                        className="w-4 h-4 accent-[#6D5CE7] rounded cursor-pointer"
+                      />
+                      <span
+                        className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
+                          downloadsConfig.enabled
+                            ? 'bg-[#10B981]/15 text-[#0D9488] dark:text-[#2DD4BF]'
+                            : 'bg-slate-200 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300'
+                        }`}
+                      >
+                        {downloadsConfig.enabled ? tr(lang, 'Aktif', 'Active') : tr(lang, 'Nonaktif', 'Off')}
+                      </span>
+                    </label>
+                  </div>
+
+                  {/* Windows .exe upload / link */}
+                  <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100">
+                        <Monitor className="w-4 h-4 text-blue-500" />
+                        <span>Windows Desktop (.exe)</span>
+                        {winExists && (
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                              winPermanent
+                                ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {winPermanent
+                              ? tr(lang, 'Permanen', 'Permanent')
+                              : tr(lang, 'Sementara', 'Temporary')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={downloadsConfig.windowsVersion}
+                          onChange={(e) => {
+                            downloadsDirtyRef.current = true;
+                            setDownloadsConfig((prev) => ({ ...prev, windowsVersion: e.target.value }));
+                          }}
+                          maxLength={40}
+                          placeholder={tr(lang, 'Versi (v1.0.0)', 'Version')}
+                          className="h-7 w-24 px-2 rounded-md bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7]"
+                        />
+                        <input
+                          type="text"
+                          value={downloadsConfig.windowsFileSize}
+                          onChange={(e) => {
+                            downloadsDirtyRef.current = true;
+                            setDownloadsConfig((prev) => ({ ...prev, windowsFileSize: e.target.value }));
+                          }}
+                          maxLength={40}
+                          placeholder={tr(lang, 'Ukuran (~65 MB)', 'Size')}
+                          className="h-7 w-24 px-2 rounded-md bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7]"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-zinc-400 mb-1">
+                        {tr(lang, 'Link Download .exe (Opsional, misal GitHub Releases / Google Drive)', 'Direct .exe Link (Optional, e.g. GitHub Releases / Google Drive)')}
+                      </label>
+                      <input
+                        type="text"
+                        value={
+                          downloadsConfig.windowsUrl.startsWith('/api/')
+                            ? ''
+                            : downloadsConfig.windowsUrl
+                        }
+                        onChange={(e) => {
+                          downloadsDirtyRef.current = true;
+                          setDownloadsConfig((prev) => ({ ...prev, windowsUrl: e.target.value }));
+                        }}
+                        maxLength={500}
+                        placeholder="https://github.com/.../ZiiYou-Setup.exe"
+                        className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7]"
+                      />
+                    </div>
+
+                    {winExists ? (
+                      <div
+                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
+                          winPermanent
+                            ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60'
+                            : 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-200 dark:border-amber-800/60'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p
+                            className={`text-xs font-semibold truncate ${
+                              winPermanent
+                                ? 'text-emerald-900 dark:text-emerald-200'
+                                : 'text-amber-900 dark:text-amber-200'
+                            }`}
+                          >
+                            {winFileName}
+                          </p>
+                          <p
+                            className={`text-[11px] ${
+                              winPermanent
+                                ? 'text-emerald-700/80 dark:text-emerald-300/80'
+                                : 'text-amber-700/85 dark:text-amber-300/85'
+                            }`}
+                          >
+                            {winSizeLabel ? `${winSizeLabel} · ` : ''}
+                            {winSourceLabel}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteInstaller('windows')}
+                          className="h-8 px-2.5 rounded-lg bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/50 border border-red-200 dark:border-red-900/70 text-red-600 dark:text-red-400 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>{tr(lang, 'Hapus', 'Delete')}</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-400 dark:text-zinc-500">
+                        {tr(lang, 'Belum ada link atau file .exe yang diatur.', 'No .exe link or file configured yet.')}
+                      </p>
+                    )}
+
+                    <div className="space-y-2">
+                      <label className="w-full h-10 px-3 rounded-lg border border-dashed border-blue-300 dark:border-blue-700 bg-blue-50/60 dark:bg-blue-950/25 hover:bg-blue-100/70 dark:hover:bg-blue-950/45 text-blue-700 dark:text-blue-300 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer">
+                        {uploadingPlatform === 'windows' ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>
+                              {tr(
+                                lang,
+                                `Mengunggah... ${uploadProgress}%`,
+                                `Uploading... ${uploadProgress}%`,
+                              )}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Upload className="w-4 h-4" />
+                            <span>
+                              {winExists
+                                ? tr(lang, 'Ganti / Upload File Windows (.exe)', 'Replace / Upload Windows (.exe)')
+                                : tr(
+                                    lang,
+                                    'Atau Pilih & Upload File Windows (.exe)',
+                                    'Or Select & Upload Windows (.exe) File',
+                                  )}
+                            </span>
+                          </>
+                        )}
+                        <input
+                          type="file"
+                          accept=".exe"
+                          disabled={uploadingPlatform !== null}
+                          className="sr-only"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (file) void handleUploadInstaller('windows', file);
+                          }}
+                        />
+                      </label>
+                      {uploadingPlatform === 'windows' && (
+                        <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden">
+                          <div
+                            className="h-full bg-blue-600 transition-all duration-150"
+                            style={{ width: `${uploadProgress}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Android .apk upload / link */}
+                  <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100">
+                        <Smartphone className="w-4 h-4 text-emerald-500" />
+                        <span>Android Mobile (.apk)</span>
+                        {andExists && (
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                              andPermanent
+                                ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {andPermanent
+                              ? tr(lang, 'Permanen', 'Permanent')
+                              : tr(lang, 'Sementara', 'Temporary')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={downloadsConfig.androidVersion}
+                          onChange={(e) => {
+                            downloadsDirtyRef.current = true;
+                            setDownloadsConfig((prev) => ({ ...prev, androidVersion: e.target.value }));
+                          }}
+                          maxLength={40}
+                          placeholder={tr(lang, 'Versi (v1.0.0)', 'Version')}
+                          className="h-7 w-24 px-2 rounded-md bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7]"
+                        />
+                        <input
+                          type="text"
+                          value={downloadsConfig.androidFileSize}
+                          onChange={(e) => {
+                            downloadsDirtyRef.current = true;
+                            setDownloadsConfig((prev) => ({ ...prev, androidFileSize: e.target.value }));
+                          }}
+                          maxLength={40}
+                          placeholder={tr(lang, 'Ukuran (~25 MB)', 'Size')}
+                          className="h-7 w-24 px-2 rounded-md bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7]"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-zinc-400 mb-1">
+                        {tr(lang, 'Link Download .apk (Opsional, misal GitHub Releases / Google Drive)', 'Direct .apk Link (Optional, e.g. GitHub Releases / Google Drive)')}
+                      </label>
+                      <input
+                        type="text"
+                        value={
+                          downloadsConfig.androidUrl.startsWith('/api/')
+                            ? ''
+                            : downloadsConfig.androidUrl
+                        }
+                        onChange={(e) => {
+                          downloadsDirtyRef.current = true;
+                          setDownloadsConfig((prev) => ({ ...prev, androidUrl: e.target.value }));
+                        }}
+                        maxLength={500}
+                        placeholder="https://github.com/.../ZiiYou-App.apk"
+                        className="w-full h-9 px-3 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#6D5CE7]"
+                      />
+                    </div>
+
+                    {andExists ? (
+                      <div
+                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
+                          andPermanent
+                            ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60'
+                            : 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-200 dark:border-amber-800/60'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p
+                            className={`text-xs font-semibold truncate ${
+                              andPermanent
+                                ? 'text-emerald-900 dark:text-emerald-200'
+                                : 'text-amber-900 dark:text-amber-200'
+                            }`}
+                          >
+                            {andFileName}
+                          </p>
+                          <p
+                            className={`text-[11px] ${
+                              andPermanent
+                                ? 'text-emerald-700/80 dark:text-emerald-300/80'
+                                : 'text-amber-700/85 dark:text-amber-300/85'
+                            }`}
+                          >
+                            {andSizeLabel ? `${andSizeLabel} · ` : ''}
+                            {andSourceLabel}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteInstaller('android')}
+                          className="h-8 px-2.5 rounded-lg bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/50 border border-red-200 dark:border-red-900/70 text-red-600 dark:text-red-400 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>{tr(lang, 'Hapus', 'Delete')}</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-400 dark:text-zinc-500">
+                        {tr(lang, 'Belum ada link atau file .apk yang diatur.', 'No .apk link or file configured yet.')}
+                      </p>
+                    )}
+
+                    <div className="space-y-2">
+                      <label className="w-full h-10 px-3 rounded-lg border border-dashed border-emerald-300 dark:border-emerald-700 bg-emerald-50/60 dark:bg-emerald-950/25 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer">
+                        {uploadingPlatform === 'android' ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>
+                              {tr(
+                                lang,
+                                `Mengunggah... ${uploadProgress}%`,
+                                `Uploading... ${uploadProgress}%`,
+                              )}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Upload className="w-4 h-4" />
+                            <span>
+                              {andExists
+                                ? tr(lang, 'Ganti / Upload File Android (.apk)', 'Replace / Upload Android (.apk)')
+                                : tr(
+                                    lang,
+                                    'Atau Pilih & Upload File Android (.apk)',
+                                    'Or Select & Upload Android (.apk) File',
+                                  )}
+                            </span>
+                          </>
+                        )}
+                        <input
+                          type="file"
+                          accept=".apk"
+                          disabled={uploadingPlatform !== null}
+                          className="sr-only"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (file) void handleUploadInstaller('android', file);
+                          }}
+                        />
+                      </label>
+                      {uploadingPlatform === 'android' && (
+                        <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-600 transition-all duration-150"
+                            style={{ width: `${uploadProgress}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={downloadsSaving || uploadingPlatform !== null}
+                      onClick={() => void handleSaveDownloads()}
+                      className="h-9 px-4 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {downloadsSaving ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {downloadsSaving
+                          ? tr(lang, 'Menyimpan...', 'Saving...')
+                          : tr(lang, 'Simpan Pengaturan Unduhan', 'Save Downloads Config')}
+                      </span>
+                    </button>
+                  </div>
+
+                  {downloadsFeedback && (
+                    <p
+                      className={`text-[11px] font-medium rounded-lg px-3 py-2 border ${
+                        downloadsFeedback.tone === 'success'
+                          ? 'text-[#0D9488] dark:text-[#2DD4BF] bg-teal-50 dark:bg-teal-950/40 border-teal-200 dark:border-teal-800'
+                          : downloadsFeedback.tone === 'warning'
+                            ? 'text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800'
+                            : 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800'
+                      }`}
+                    >
+                      {downloadsFeedback.message}
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {activeTab === 'announcement' && (
             <div className="space-y-4">
               <div className="rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/40 dark:bg-violet-950/25 p-4 space-y-4">
@@ -1667,6 +2742,81 @@ export const AdminModal: React.FC<AdminModalProps> = ({
             </div>
           </div>
 
+          {/* Automatic SFU & TURN Health Status Card (every 2 hours) */}
+          <div
+            className={`rounded-xl border p-4 space-y-2.5 ${
+              mediaHealth?.hasIssue
+                ? 'border-red-300 dark:border-red-800/80 bg-red-50/70 dark:bg-red-950/30'
+                : 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/60 dark:bg-emerald-950/25'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {mediaHealth?.hasIssue ? (
+                  <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {tr(lang, 'Pemeriksaan Otomatis SFU & TURN (Tiap 2 Jam)', 'Auto SFU & TURN Health Check (Every 2 Hours)')}
+                  </h3>
+                  <p className="text-[11px] text-slate-600 dark:text-zinc-400">
+                    {mediaHealth?.lastCheckedAt
+                      ? `${tr(lang, 'Terakhir dicek:', 'Last checked:')} ${new Date(mediaHealth.lastCheckedAt).toLocaleString(getDateLocale(lang))}${mediaHealth.nextCheckAt ? ` · ${tr(lang, 'Cek berikutnya:', 'Next check:')} ${new Date(mediaHealth.nextCheckAt).toLocaleTimeString(getDateLocale(lang), { hour: '2-digit', minute: '2-digit' })}` : ''}`
+                      : tr(lang, 'Memuat status pemeriksaan otomatis...', 'Loading health check status...')}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleRefreshMediaHealth}
+                disabled={mediaHealthRefreshing}
+                className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-[11px] font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shrink-0"
+              >
+                {mediaHealthRefreshing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                <span>{tr(lang, 'Periksa Ulang', 'Re-check')}</span>
+              </button>
+            </div>
+            {mediaHealth && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                <div className="rounded-lg bg-white/80 dark:bg-zinc-900/70 border border-slate-200/80 dark:border-zinc-800 p-2.5 space-y-0.5">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    LiveKit SFU:{' '}
+                    <span className={mediaHealth.sfu.healthy ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                      {mediaHealth.sfu.healthy
+                        ? tr(lang, 'Standby / Siap', 'Standby / Ready')
+                        : tr(lang, 'Bermasalah (!)', 'Issue (!)')}
+                    </span>
+                  </p>
+                  {mediaHealth.sfu.error && (
+                    <p className="text-red-600 dark:text-red-400 break-words">{mediaHealth.sfu.error}</p>
+                  )}
+                </div>
+                <div className="rounded-lg bg-white/80 dark:bg-zinc-900/70 border border-slate-200/80 dark:border-zinc-800 p-2.5 space-y-0.5">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    TURN Relay:{' '}
+                    <span className={mediaHealth.turn.healthy ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                      {mediaHealth.turn.healthy
+                        ? tr(lang, 'Standby / Siap', 'Standby / Ready')
+                        : tr(lang, 'Bermasalah (!)', 'Issue (!)')}
+                    </span>
+                  </p>
+                  <p className="text-slate-500 dark:text-zinc-400">
+                    UDP: {mediaHealth.turn.udpOk ? 'OK' : '—'} · TCP: {mediaHealth.turn.tcpOk ? 'OK' : '—'}
+                  </p>
+                  {mediaHealth.turn.error && (
+                    <p className="text-red-600 dark:text-red-400 break-words">{mediaHealth.turn.error}</p>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* LiveKit SFU Configuration Card (Large Meetings Scalability) */}
           <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/45 dark:bg-indigo-950/30 p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1806,6 +2956,13 @@ export const AdminModal: React.FC<AdminModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {sfuAuthWarning && !sfuTestResult && (
+                <div className="text-xs p-2.5 rounded-lg border flex items-start gap-2 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800">
+                  <HelpCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <p className="text-[11px] leading-relaxed">{sfuAuthWarning}</p>
+                </div>
+              )}
 
               {sfuTestResult && (
                 <div

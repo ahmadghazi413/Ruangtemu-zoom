@@ -157,6 +157,43 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAppDownloads(data) {
+      return data.keys().hasAll([
+          'enabled',
+          'windowsUrl',
+          'windowsVersion',
+          'windowsFileSize',
+          'androidUrl',
+          'androidVersion',
+          'androidFileSize',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'enabled',
+          'windowsUrl',
+          'windowsVersion',
+          'windowsFileSize',
+          'androidUrl',
+          'androidVersion',
+          'androidFileSize',
+          'updatedAt'
+        ])
+        && data.enabled is bool
+        && data.windowsUrl is string
+        && data.windowsUrl.size() <= 500
+        && data.windowsVersion is string
+        && data.windowsVersion.size() <= 40
+        && data.windowsFileSize is string
+        && data.windowsFileSize.size() <= 40
+        && data.androidUrl is string
+        && data.androidUrl.size() <= 500
+        && data.androidVersion is string
+        && data.androidVersion.size() <= 40
+        && data.androidFileSize is string
+        && data.androidFileSize.size() <= 40
+        && data.updatedAt is timestamp;
+    }
+
     function isValidTurnServerConfig(data) {
       return data.keys().hasAll(['url', 'username', 'credential', 'updatedAt'])
         && data.keys().hasOnly(['url', 'username', 'credential', 'updatedAt'])
@@ -268,9 +305,9 @@ service cloud.firestore {
       }
     }
 
-    // Public non-PII app configuration (domain transition notice & site announcement), writable only by Admin
+    // Public non-PII app configuration (domain transition notice, site announcement, app downloads), writable only by Admin
     match /appSettings/{settingId} {
-      allow get: if isValidId(settingId) && settingId in ['domainTransition', 'siteAnnouncement'];
+      allow get: if isValidId(settingId) && settingId in ['domainTransition', 'siteAnnouncement', 'appDownloads'];
       allow list: if false;
       allow create: if isValidId(settingId)
         && isAdmin()
@@ -278,6 +315,7 @@ service cloud.firestore {
         && (
           (settingId == 'domainTransition' && isValidDomainTransition(incoming()))
           || (settingId == 'siteAnnouncement' && isValidSiteAnnouncement(incoming()))
+          || (settingId == 'appDownloads' && isValidAppDownloads(incoming()))
         );
       allow update: if isValidId(settingId)
         && isAdmin()
@@ -300,6 +338,18 @@ service cloud.firestore {
               'buttonText',
               'updatedAt'
             ]))
+          || (settingId == 'appDownloads'
+            && isValidAppDownloads(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled',
+              'windowsUrl',
+              'windowsVersion',
+              'windowsFileSize',
+              'androidUrl',
+              'androidVersion',
+              'androidFileSize',
+              'updatedAt'
+            ]))
         );
       allow delete: if false;
     }
@@ -308,17 +358,7 @@ service cloud.firestore {
     match /turnSettings/{settingId} {
       allow get: if isValidId(settingId) && settingId == 'default';
       allow list: if false;
-      allow create: if isValidId(settingId)
-        && settingId == 'default'
-        && isAdmin()
-        && isValidTurnServerConfig(incoming())
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(settingId)
-        && settingId == 'default'
-        && isAdmin()
-        && isValidTurnServerConfig(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['url', 'username', 'credential', 'updatedAt'])
-        && incoming().updatedAt == request.time;
+      allow create, update: if isValidId(settingId) && settingId == 'default' && isAdmin();
       allow delete: if false;
     }
 
@@ -326,17 +366,7 @@ service cloud.firestore {
     match /sfuSettings/{settingId} {
       allow get: if isValidId(settingId) && settingId == 'default' && isAdmin();
       allow list: if false;
-      allow create: if isValidId(settingId)
-        && settingId == 'default'
-        && isAdmin()
-        && isValidSfuServerConfig(incoming())
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(settingId)
-        && settingId == 'default'
-        && isAdmin()
-        && isValidSfuServerConfig(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'url', 'apiKey', 'apiSecret', 'updatedAt'])
-        && incoming().updatedAt == request.time;
+      allow create, update: if isValidId(settingId) && settingId == 'default' && isAdmin();
       allow delete: if false;
     }
   }

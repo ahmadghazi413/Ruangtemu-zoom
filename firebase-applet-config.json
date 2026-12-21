@@ -1,12 +1,12 @@
 {
-  "projectId": "fundamental-subject-zdrm3",
-  "appId": "1:214032173550:web:ca25e5e6137522754fe6ff",
-  "apiKey": "AIzaSyDyxDKNUAmVRX0rlZS6KedXB8qAaAIJggY",
-  "authDomain": "fundamental-subject-zdrm3.firebaseapp.com",
+  "projectId": "ziiyou-app",
+  "appId": "1:874844794250:web:439b36af1878323f652c73",
+  "apiKey": "AIzaSyDk_Th6FeGVjHQcUQdC30n8mu3D9yBWLVQ",
+  "authDomain": "ziiyou-app.firebaseapp.com",
   "firestoreDatabaseId": "ai-studio-ruangtemu-42e8d16c-4b88-4111-b548-c4ce647079d7",
-  "storageBucket": "fundamental-subject-zdrm3.firebasestorage.app",
-  "messagingSenderId": "214032173550",
-  "measurementId": "",
-  "oAuthClientId": "214032173550-6si6vrf5tejk01m2baahr5k8tcsm1qai.apps.googleusercontent.com",
+  "storageBucket": "ziiyou-app.firebasestorage.app",
+  "messagingSenderId": "874844794250",
+  "measurementId": "G-GRPJ476C4G",
+  "oAuthClientId": "874844794250-ik1e5b956b1j3kkj39omh2knakrko8ec.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

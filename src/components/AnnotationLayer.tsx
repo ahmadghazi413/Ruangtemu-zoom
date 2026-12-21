@@ -43,39 +43,77 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
   const isPointerDownRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const erasedIdsRef = useRef<Set<string>>(new Set());
+  const strokesRef = useRef<AnnotationStroke[]>(strokes);
+  const erasableStrokesRef = useRef<AnnotationStroke[] | undefined>(erasableStrokes);
+  const sizeRef = useRef({ width: 0, height: 0 });
+  const zoomScaleRef = useRef(zoomScale);
+  const rafRef = useRef<number | null>(null);
+  const onAddStrokeRef = useRef(onAddStroke);
+  const onRemoveStrokeRef = useRef(onRemoveStroke);
   const [size, setSize] = useState({ width: 0, height: 0 });
 
-  const redraw = useCallback(() => {
+  // Keep refs synchronized with latest props without recreating callbacks/effects
+  strokesRef.current = strokes;
+  erasableStrokesRef.current = erasableStrokes;
+  zoomScaleRef.current = zoomScale;
+  onAddStrokeRef.current = onAddStroke;
+  onRemoveStrokeRef.current = onRemoveStroke;
+
+  const paintNow = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(1, Math.round(canvas.clientWidth || size.width || rect.width));
-    const cssH = Math.max(1, Math.round(canvas.clientHeight || size.height || rect.height));
+    const cssW = Math.max(1, Math.round(canvas.clientWidth || sizeRef.current.width || rect.width));
+    const cssH = Math.max(1, Math.round(canvas.clientHeight || sizeRef.current.height || rect.height));
     const baseDpr = window.devicePixelRatio || 1;
-    const dpr = Math.min(baseDpr * (zoomScale > 1.2 ? 2 : 1), 3);
+    const dpr = Math.min(baseDpr * (zoomScaleRef.current > 1.2 ? 2 : 1), 3);
 
-    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-      canvas.width = Math.round(cssW * dpr);
-      canvas.height = Math.round(cssH * dpr);
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
-    renderAnnotationStrokes(ctx, cssW, cssH, strokes, draftRef.current);
-  }, [strokes, size.width, size.height, zoomScale]);
+    renderAnnotationStrokes(ctx, cssW, cssH, strokesRef.current, draftRef.current);
+  }, []);
+
+  const scheduleRedraw = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      paintNow();
+    });
+  }, [paintNow]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    const updateSize = (w: number, h: number) => {
+      const rw = Math.round(w);
+      const rh = Math.round(h);
+      if (rw === sizeRef.current.width && rh === sizeRef.current.height) return;
+      sizeRef.current = { width: rw, height: rh };
+      setSize({ width: rw, height: rh });
+    };
+
     const updateFromRect = () => {
       const r = canvas.getBoundingClientRect();
-      setSize({
-        width: Math.round(r.width),
-        height: Math.round(r.height),
-      });
+      updateSize(r.width, r.height);
     };
     updateFromRect();
 
@@ -87,26 +125,53 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
     const ro = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      setSize({
-        width: Math.round(entry.contentRect.width),
-        height: Math.round(entry.contentRect.height),
-      });
+      updateSize(entry.contentRect.width, entry.contentRect.height);
     });
     ro.observe(canvas);
     return () => ro.disconnect();
   }, []);
 
+  // Re-paint whenever committed strokes, canvas size, or zoom change (NEVER cancels active draft!)
   useEffect(() => {
-    redraw();
-  }, [redraw, size]);
+    paintNow();
+  }, [strokes, size.width, size.height, zoomScale, paintNow]);
 
-  // Cancel any in-progress draft when scope changes or drawing disabled
+  // Cancel any in-progress draft ONLY when scope changes or drawing is disabled
   useEffect(() => {
     draftRef.current = null;
     isPointerDownRef.current = false;
     activePointerIdRef.current = null;
-    redraw();
-  }, [scopeKey, drawingEnabled, redraw]);
+    erasedIdsRef.current.clear();
+    paintNow();
+  }, [scopeKey, drawingEnabled, paintNow]);
+
+  // Safety cleanup if window loses focus mid-stroke
+  useEffect(() => {
+    const handleBlur = () => {
+      if (!isPointerDownRef.current) return;
+      const draft = draftRef.current;
+      draftRef.current = null;
+      isPointerDownRef.current = false;
+      activePointerIdRef.current = null;
+      erasedIdsRef.current.clear();
+      if (draft) {
+        if (draft.tool === 'arrow' || draft.tool === 'rect') {
+          if (draft.points.length >= 2) {
+            const p0 = draft.points[0];
+            const p1 = draft.points[draft.points.length - 1];
+            if (Math.hypot(p1.x - p0.x, p1.y - p0.y) >= 0.008) {
+              onAddStrokeRef.current(draft);
+            }
+          }
+        } else if (draft.points.length >= 1) {
+          onAddStrokeRef.current(draft);
+        }
+      }
+      paintNow();
+    };
+    window.addEventListener('blur', handleBlur);
+    return () => window.removeEventListener('blur', handleBlur);
+  }, [paintNow]);
 
   const toNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>): AnnotationPoint | null => {
     const canvas = canvasRef.current;
@@ -119,11 +184,33 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
     };
   };
 
+  const commitDraft = useCallback(() => {
+    const draft = draftRef.current;
+    draftRef.current = null;
+    if (!draft) {
+      paintNow();
+      return;
+    }
+
+    if (draft.tool === 'arrow' || draft.tool === 'rect') {
+      if (draft.points.length >= 2) {
+        const p0 = draft.points[0];
+        const p1 = draft.points[draft.points.length - 1];
+        if (Math.hypot(p1.x - p0.x, p1.y - p0.y) >= 0.008) {
+          onAddStrokeRef.current(draft);
+        }
+      }
+    } else if (draft.points.length >= 1) {
+      onAddStrokeRef.current(draft);
+    }
+    paintNow();
+  }, [paintNow]);
+
   const handleEraseAt = (pt: AnnotationPoint) => {
-    const hitId = findHitStrokeId(erasableStrokes ?? strokes, pt);
+    const hitId = findHitStrokeId(erasableStrokesRef.current ?? strokesRef.current, pt);
     if (hitId && !erasedIdsRef.current.has(hitId)) {
       erasedIdsRef.current.add(hitId);
-      onRemoveStroke(hitId);
+      onRemoveStrokeRef.current(hitId);
     }
   };
 
@@ -136,6 +223,11 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
     const pt = toNormalizedPoint(e);
     if (!pt) return;
 
+    // If a previous stroke was somehow left open without pointerup, commit it first instead of dropping the new stroke
+    if (isPointerDownRef.current && draftRef.current) {
+      commitDraft();
+    }
+
     isPointerDownRef.current = true;
     activePointerIdRef.current = e.pointerId;
     erasedIdsRef.current.clear();
@@ -143,7 +235,7 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // ignore
+      // ignore if capture unavailable
     }
 
     if (tool === 'eraser') {
@@ -162,12 +254,21 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
       scopeKey,
       createdAt: Date.now(),
     };
-    redraw();
+    paintNow();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!drawingEnabled || !isPointerDownRef.current) return;
     if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
+
+    // Recover gracefully if mouse button was released outside window
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      isPointerDownRef.current = false;
+      activePointerIdRef.current = null;
+      erasedIdsRef.current.clear();
+      commitDraft();
+      return;
+    }
 
     const pt = toNormalizedPoint(e);
     if (!pt) return;
@@ -182,15 +283,19 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
 
     if (draft.tool === 'arrow' || draft.tool === 'rect') {
       draft.points = [draft.points[0], pt];
-      redraw();
+      scheduleRedraw();
       return;
     }
 
     const last = draft.points[draft.points.length - 1];
     const distSq = (pt.x - last.x) ** 2 + (pt.y - last.y) ** 2;
-    if (distSq >= 0.00001 && draft.points.length < 950) {
+    if (distSq >= 0.00001) {
+      if (draft.points.length >= 960) {
+        // Keep every other point to stay within server limit of 1000 while still drawing long strokes
+        draft.points = draft.points.filter((_, idx) => idx === 0 || idx % 2 === 0);
+      }
       draft.points.push(pt);
-      redraw();
+      scheduleRedraw();
     }
   };
 
@@ -210,25 +315,7 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
       // ignore
     }
 
-    const draft = draftRef.current;
-    draftRef.current = null;
-    if (!draft) {
-      redraw();
-      return;
-    }
-
-    if (draft.tool === 'arrow' || draft.tool === 'rect') {
-      if (draft.points.length >= 2) {
-        const p0 = draft.points[0];
-        const p1 = draft.points[draft.points.length - 1];
-        if (Math.hypot(p1.x - p0.x, p1.y - p0.y) >= 0.008) {
-          onAddStroke(draft);
-        }
-      }
-    } else if (draft.points.length >= 1) {
-      onAddStroke(draft);
-    }
-    redraw();
+    commitDraft();
   };
 
   return (
@@ -238,7 +325,11 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={finishStroke}
       onPointerCancel={finishStroke}
-      className={`absolute inset-0 w-full h-full z-10 ${
+      onLostPointerCapture={finishStroke}
+      onContextMenu={(e) => {
+        if (drawingEnabled) e.preventDefault();
+      }}
+      className={`absolute inset-0 w-full h-full z-10 select-none ${
         drawingEnabled
           ? tool === 'eraser'
             ? 'pointer-events-auto touch-none cursor-cell'

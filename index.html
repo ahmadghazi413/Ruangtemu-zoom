@@ -144,23 +144,45 @@
         window.__rapatShowBootIssue = showBootIssue;
         window.addEventListener('error', function (ev) {
           if (window.__RAPAT_MOUNTED__) return;
+          var srcFile = (ev && ev.filename) || '';
+          if (srcFile && srcFile.indexOf(window.location.origin) === -1) return;
           var msg = (ev && ev.message) || 'Gagal memuat skrip aplikasi.';
-          showBootIssue('Halaman Gagal Dimuat', msg + ' Coba buka tautan ini langsung di Chrome atau Safari versi terbaru.');
+          showBootIssue('Halaman Gagal Dimuat', msg + ' Coba muat ulang atau buka tautan ini di Chrome atau Safari versi terbaru.');
         });
         window.addEventListener('unhandledrejection', function (ev) {
           if (window.__RAPAT_MOUNTED__) return;
           var reason = ev && ev.reason;
-          var msg = (reason && (reason.message || String(reason))) || 'Gagal memproses skrip aplikasi.';
-          showBootIssue('Halaman Gagal Dimuat', msg + ' Coba buka tautan ini langsung di Chrome atau Safari.');
+          var msg = (reason && (reason.message || String(reason))) || '';
+          if (!msg || /font|analytics|gtag|extension/i.test(msg)) return;
+          showBootIssue('Halaman Gagal Dimuat', msg + ' Coba muat ulang atau buka tautan ini di Chrome atau Safari.');
         });
-        setTimeout(function () {
-          if (!window.__RAPAT_MOUNTED__) {
+        var bootElapsedVisibleMs = 0;
+        var slowHintShown = false;
+        var bootWatchdog = setInterval(function () {
+          if (window.__RAPAT_MOUNTED__) {
+            clearInterval(bootWatchdog);
+            return;
+          }
+          if (document.visibilityState === 'hidden') return;
+          bootElapsedVisibleMs += 1000;
+          if (bootElapsedVisibleMs >= 14000 && !slowHintShown) {
+            slowHintShown = true;
+            var splash = document.getElementById('rapat-boot-splash');
+            if (splash) {
+              var hint = document.createElement('div');
+              hint.style.cssText = 'margin-top:14px;font-size:12px;color:#64748B;max-width:300px;line-height:1.5;';
+              hint.innerHTML = 'Koneksi sedang lambat atau server baru dinyalakan. Mohon tunggu sebentar...<br><button type="button" onclick="window.location.reload()" style="margin-top:10px;padding:7px 14px;border:1px solid #CBD5E1;border-radius:8px;background:#FFFFFF;color:#0F172A;font-size:12px;font-weight:600;cursor:pointer;">Muat Ulang Halaman</button>';
+              splash.appendChild(hint);
+            }
+          }
+          if (bootElapsedVisibleMs >= 60000) {
+            clearInterval(bootWatchdog);
             showBootIssue(
-              'Browser atau Koneksi Tidak Mendukung',
-              'Aplikasi gagal berjalan di browser ini atau koneksi terhambat. Perbarui Chrome/Safari atau buka tautan ini langsung di browser utama.'
+              'Koneksi Terhambat atau Browser Tidak Mendukung',
+              'Aplikasi belum selesai dimuat setelah menunggu cukup lama. Periksa koneksi internet Anda, tekan Muat Ulang, atau buka tautan ini di Chrome/Safari terbaru.'
             );
           }
-        }, 12000);
+        }, 1000);
       })();
     </script>
     <script

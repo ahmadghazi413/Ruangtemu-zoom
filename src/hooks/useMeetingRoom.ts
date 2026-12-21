@@ -20,7 +20,12 @@ import type {
   SharedSnapshot,
   TurnConfig,
 } from '../types';
-import { playUnaryWavAudio } from '../utils/audio';
+import {
+  RECORDING_START_SOUND_URL,
+  RECORDING_STOP_SOUND_URL,
+  playPublicAudioCue,
+  playUnaryWavAudio,
+} from '../utils/audio';
 import { clampPresentationViewport, DEFAULT_PRESENTATION_VIEWPORT } from '../utils/presentation';
 import { isUltraLowRamDevice } from '../utils/deviceTier';
 import { getCustomTurnConfig } from '../components/AdminModal';
@@ -52,6 +57,9 @@ interface UseMeetingRoomOptions {
   ttsAudioBridgeRef: React.RefObject<TtsAudioBridge>;
   onIncomingTtsNotice?: (notice: { senderName: string; text: string }) => void;
   onRoomError?: (message: string) => void;
+  isCreator?: boolean;
+  userUid?: string;
+  onRoomEnded?: (byName?: string) => void;
 }
 
 interface PeerStatsSnapshot {
@@ -106,23 +114,22 @@ export function buildRtcConfig(custom: { url: string; username?: string; credent
     ? custom.url.split(',').map((u) => u.trim()).filter(Boolean)
     : [custom.url.trim()];
 
-  const expandedUrls: string[] = [];
+  const expandedSet = new Set<string>();
   for (const raw of rawUrls) {
     let clean = raw;
     if (!clean.startsWith('turn:') && !clean.startsWith('turns:') && !clean.startsWith('stun:')) {
       clean = `turn:${clean}`;
     }
-    expandedUrls.push(clean);
-    // If it's a standard turn url, also expand with transport=tcp and turns for strict firewalls/CGNAT
+    expandedSet.add(clean);
+    // Always add TCP fallback for turn: URLs without explicit transport= so cellular/office NATs blocking UDP 3478 still relay
     if (clean.startsWith('turn:') && !clean.includes('transport=')) {
+      expandedSet.add(`${clean}?transport=tcp`);
       if (clean.includes(':443')) {
-        expandedUrls.push(`${clean}?transport=tcp`);
-        expandedUrls.push(clean.replace('turn:', 'turns:') + '?transport=tcp');
-      } else if (clean.includes(':80')) {
-        expandedUrls.push(`${clean}?transport=tcp`);
+        expandedSet.add(`${clean.replace('turn:', 'turns:')}?transport=tcp`);
       }
     }
   }
+  const expandedUrls = Array.from(expandedSet);
 
   return {
     ...RTC_CONFIG,
@@ -167,17 +174,17 @@ function applyCameraSenderBitrate(
       params.encodings = [{}];
     }
     if (quality === 'very-low') {
-      params.encodings[0].maxBitrate = 85_000;
-      params.encodings[0].maxFramerate = 10;
+      params.encodings[0].maxBitrate = 140_000;
+      params.encodings[0].maxFramerate = 12;
       params.encodings[0].scaleResolutionDownBy = 2;
       params.degradationPreference = 'maintain-framerate';
     } else if (quality === 'low' || lowBw || ultraLowRam) {
-      params.encodings[0].maxBitrate = ultraLowRam ? 150_000 : 160_000;
+      params.encodings[0].maxBitrate = ultraLowRam ? 220_000 : 280_000;
       params.encodings[0].maxFramerate = 15;
-      params.encodings[0].scaleResolutionDownBy = ultraLowRam ? 1.5 : 1.5;
+      params.encodings[0].scaleResolutionDownBy = 1.5;
       params.degradationPreference = 'balanced';
     } else {
-      params.encodings[0].maxBitrate = 500_000;
+      params.encodings[0].maxBitrate = 750_000;
       params.encodings[0].maxFramerate = 24;
       params.encodings[0].scaleResolutionDownBy = 1;
       params.degradationPreference = 'balanced';
@@ -262,12 +269,23 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     ttsAudioBridgeRef,
     onIncomingTtsNotice,
     onRoomError,
+    isCreator = false,
+    userUid = '',
+    onRoomEnded,
   } = options;
+
+  const isCreatorRef = useRef(isCreator);
+  isCreatorRef.current = isCreator;
+  const userUidRef = useRef(userUid);
+  userUidRef.current = userUid;
+  const onRoomEndedRef = useRef(onRoomEnded);
+  onRoomEndedRef.current = onRoomEnded;
 
   const langRef = useRef<AppLang>(lang);
   langRef.current = lang;
 
   const [participants, setParticipants] = useState<Participant[]>([]);
+  const [hostPeerId, setHostPeerId] = useState<string | null>(null);
   const [relayedScreen, setRelayedScreen] = useState<RelayedScreenFrame | null>(null);
   const [sharedSnapshot, setSharedSnapshot] = useState<SharedSnapshot | null>(null);
   const [sharedDocument, setSharedDocument] = useState<SharedDocumentMeta | null>(null);
@@ -287,10 +305,20 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
   const [hasUnstablePeer, setHasUnstablePeer] = useState(false);
   const [peerConnectionStates, setPeerConnectionStates] = useState<Map<string, RTCIceConnectionState>>(new Map());
   const [sfuActive, setSfuActive] = useState(false);
+  const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState(false);
   const sfuActiveRef = useRef(false);
   sfuActiveRef.current = sfuActive;
+  const serverSfuEnabledRef = useRef(false);
+  const joinedRef = useRef(joined);
+  joinedRef.current = joined;
   const serverTurnConfigRef = useRef<TurnConfig | null>(null);
+  const closePeerConnectionRef = useRef<(remotePeerId: string) => void>(() => undefined);
   const livekitRoomRef = useRef<Room | null>(null);
+  const livekitRoomKeyRef = useRef<string>('');
+  const livekitQualityTimerRef = useRef<number | null>(null);
+  const livekitRetryTimerRef = useRef<number | null>(null);
+  const livekitRetryAttemptRef = useRef(0);
+  const livekitConnectedAtRef = useRef<number>(0);
   const livekitSessionVersionRef = useRef(0);
   const livekitSyncLockRef = useRef<Promise<void>>(Promise.resolve());
   const livekitStreamCacheRef = useRef<
@@ -299,19 +327,36 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
 
   useEffect(() => {
     let active = true;
-    void fetchTurnServerConfig()
-      .then((cfg) => {
-        if (active && cfg && cfg.url) {
-          serverTurnConfigRef.current = cfg;
+    const applyLoadedTurnConfig = (cfg: TurnConfig | null) => {
+      if (!active || !cfg || !cfg.url || !cfg.url.trim()) return;
+      const prev = serverTurnConfigRef.current;
+      const changed =
+        !prev ||
+        prev.url !== cfg.url ||
+        prev.username !== cfg.username ||
+        prev.credential !== cfg.credential;
+      serverTurnConfigRef.current = cfg;
+      if (!changed || sfuActiveRef.current) return;
+      // Rebuild any peer connection that was created before TURN config arrived and is not connected yet
+      for (const [remotePeerId, peerState] of Array.from(peersRef.current.entries())) {
+        const ics = peerState.pc.iceConnectionState;
+        const cs = peerState.pc.connectionState;
+        if (ics !== 'connected' && ics !== 'completed' && cs !== 'connected') {
+          closePeerConnectionRef.current(remotePeerId);
+          ensurePeerConnectionRef.current(remotePeerId);
         }
-      })
+      }
+    };
+
+    void fetchTurnServerConfig()
+      .then((cfg) => applyLoadedTurnConfig(cfg))
       .catch(() => undefined);
 
     fetch('/api/turn-config')
       .then((res) => res.json())
       .then((data: { ok?: boolean; turnConfig?: TurnConfig | null }) => {
-        if (active && data && data.turnConfig && data.turnConfig.url && !serverTurnConfigRef.current) {
-          serverTurnConfigRef.current = data.turnConfig;
+        if (active && data?.turnConfig?.url && !serverTurnConfigRef.current) {
+          applyLoadedTurnConfig(data.turnConfig);
         }
       })
       .catch(() => undefined);
@@ -489,7 +534,23 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           peerState.camVideoSender = null;
         }
       } else if (rawCamVideo && localCamStream) {
-        const sender = pc.addTrack(rawCamVideo, localCamStream);
+        const reusableVideoTransceiver = pc
+          .getTransceivers()
+          .find(
+            (t) =>
+              t.direction !== 'stopped' &&
+              !t.sender.track &&
+              t.receiver.track?.kind === 'video',
+          );
+        let sender: RTCRtpSender;
+        if (reusableVideoTransceiver) {
+          reusableVideoTransceiver.direction = 'sendrecv';
+          void reusableVideoTransceiver.sender.replaceTrack(rawCamVideo).catch(() => undefined);
+          reusableVideoTransceiver.sender.setStreams?.(localCamStream);
+          sender = reusableVideoTransceiver.sender;
+        } else {
+          sender = pc.addTrack(rawCamVideo, localCamStream);
+        }
         if (peerState) peerState.camVideoSender = sender;
         if (!isWatched) {
           void sender.replaceTrack(null).catch(() => undefined);
@@ -549,7 +610,23 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           peerState.micAudioSender = null;
         }
       } else if (rawMicAudio && localCamStream) {
-        const sender = pc.addTrack(rawMicAudio, localCamStream);
+        const reusableAudioTransceiver = pc
+          .getTransceivers()
+          .find(
+            (t) =>
+              t.direction !== 'stopped' &&
+              !t.sender.track &&
+              t.receiver.track?.kind === 'audio',
+          );
+        let sender: RTCRtpSender;
+        if (reusableAudioTransceiver) {
+          reusableAudioTransceiver.direction = 'sendrecv';
+          void reusableAudioTransceiver.sender.replaceTrack(rawMicAudio).catch(() => undefined);
+          reusableAudioTransceiver.sender.setStreams?.(localCamStream);
+          sender = reusableAudioTransceiver.sender;
+        } else {
+          sender = pc.addTrack(rawMicAudio, localCamStream);
+        }
         if (peerState) peerState.micAudioSender = sender;
       }
 
@@ -648,6 +725,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     },
     [refreshPeerUnstableFlag],
   );
+  closePeerConnectionRef.current = closePeerConnection;
 
   const ensurePeerConnectionRef = useRef<(remotePeerId: string) => PeerState>(() => {
     throw new Error('ensurePeerConnection called before initialization');
@@ -1010,7 +1088,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           source: Track.Source.Camera,
           simulcast: true,
           videoEncoding: {
-            maxBitrate: isUltraLowRamDevice() ? 220_000 : 500_000,
+            maxBitrate: isUltraLowRamDevice() ? 250_000 : 750_000,
             maxFramerate: 24,
           },
         });
@@ -1037,8 +1115,27 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       .catch(() => undefined);
   }, []);
 
+  const clearLiveKitQualityTimer = useCallback(() => {
+    if (livekitQualityTimerRef.current !== null) {
+      window.clearTimeout(livekitQualityTimerRef.current);
+      livekitQualityTimerRef.current = null;
+    }
+  }, []);
+
+  const clearLiveKitRetryTimer = useCallback(() => {
+    if (livekitRetryTimerRef.current !== null) {
+      window.clearTimeout(livekitRetryTimerRef.current);
+      livekitRetryTimerRef.current = null;
+    }
+  }, []);
+
   const disconnectLiveKit = useCallback(async (clearRemote = false) => {
     livekitSessionVersionRef.current += 1;
+    clearLiveKitQualityTimer();
+    clearLiveKitRetryTimer();
+    livekitRetryAttemptRef.current = 0;
+    livekitRoomKeyRef.current = '';
+    livekitConnectedAtRef.current = 0;
     const lkRoom = livekitRoomRef.current;
     livekitRoomRef.current = null;
     if (lkRoom) {
@@ -1057,14 +1154,39 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       setRemoteScreenStreams(new Map());
       setPeerConnectionStates(new Map());
       setHasUnstablePeer(false);
+      setLocalNetworkQuality('good');
     }
-  }, []);
+  }, [clearLiveKitQualityTimer, clearLiveKitRetryTimer]);
+
+  const startLiveKitSessionRef = useRef<(targetRoomId: string, targetPeerId: string) => Promise<void>>(
+    async () => undefined,
+  );
 
   const startLiveKitSession = useCallback(
     async (targetRoomId: string, targetPeerId: string) => {
-      const sessionVersion = ++livekitSessionVersionRef.current;
+      const targetKey = `${targetRoomId}:${targetPeerId}`;
+      const existingLk = livekitRoomRef.current;
+      if (
+        existingLk &&
+        livekitRoomKeyRef.current === targetKey &&
+        (existingLk.state === LkConnectionState.Connected ||
+          existingLk.state === LkConnectionState.Connecting ||
+          existingLk.state === LkConnectionState.Reconnecting)
+      ) {
+        clearLiveKitRetryTimer();
+        if (existingLk.state === LkConnectionState.Connected) {
+          syncLiveKitSubscriptions();
+          syncLiveKitLocalTracks();
+          rebuildLiveKitRemoteStreams();
+        }
+        return;
+      }
 
-      // Close P2P mesh peer connections before switching media transport to LiveKit SFU
+      const sessionVersion = ++livekitSessionVersionRef.current;
+      clearLiveKitQualityTimer();
+      clearLiveKitRetryTimer();
+
+      // Close any P2P mesh peer connections before routing media through LiveKit SFU
       for (const remotePeerId of Array.from(peersRef.current.keys())) {
         closePeerConnection(remotePeerId);
       }
@@ -1076,18 +1198,44 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           // ignore
         }
         livekitRoomRef.current = null;
+        livekitRoomKeyRef.current = '';
       }
       livekitStreamCacheRef.current.clear();
 
       const fallbackToMesh = () => {
         if (livekitSessionVersionRef.current !== sessionVersion) return;
+        clearLiveKitQualityTimer();
+        clearLiveKitRetryTimer();
+        livekitRetryAttemptRef.current = 0;
+        livekitRoomKeyRef.current = '';
+        livekitConnectedAtRef.current = 0;
+        serverSfuEnabledRef.current = false;
         sfuActiveRef.current = false;
         setSfuActive(false);
+        setLocalNetworkQuality('good');
         for (const p of participantsRef.current) {
           if (p.id !== targetPeerId) {
             ensurePeerConnectionRef.current(p.id);
           }
         }
+      };
+
+      const scheduleLiveKitRetry = () => {
+        if (livekitSessionVersionRef.current !== sessionVersion) return;
+        if (!joinedRef.current || !serverSfuEnabledRef.current) return;
+        clearLiveKitRetryTimer();
+        // Keep media strictly on SFU when SFU is active on the server; never silently split into P2P Mesh
+        sfuActiveRef.current = true;
+        setSfuActive(true);
+        setHasUnstablePeer(true);
+        const attempt = livekitRetryAttemptRef.current;
+        livekitRetryAttemptRef.current = Math.min(attempt + 1, 6);
+        const delayMs = Math.min(5000, 1200 + attempt * 900);
+        livekitRetryTimerRef.current = window.setTimeout(() => {
+          livekitRetryTimerRef.current = null;
+          if (!joinedRef.current || !serverSfuEnabledRef.current) return;
+          void startLiveKitSessionRef.current(targetRoomId, targetPeerId);
+        }, delayMs);
       };
 
       try {
@@ -1098,14 +1246,23 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
         });
 
         if (livekitSessionVersionRef.current !== sessionVersion) return;
-        if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          token?: string;
+          url?: string;
+          fallbackToMesh?: boolean;
+        };
+
+        if (data.fallbackToMesh) {
           fallbackToMesh();
           return;
         }
-
-        const data = (await res.json()) as { ok?: boolean; token?: string; url?: string };
-        if (!data.ok || !data.token || !data.url) {
-          fallbackToMesh();
+        if (!res.ok || !data.ok || !data.token || !data.url) {
+          if (serverSfuEnabledRef.current) {
+            scheduleLiveKitRetry();
+          } else {
+            fallbackToMesh();
+          }
           return;
         }
 
@@ -1121,9 +1278,14 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
 
         lkRoom.on(RoomEvent.Connected, () => {
           if (livekitRoomRef.current !== lkRoom) return;
+          livekitConnectedAtRef.current = Date.now();
+          livekitRetryAttemptRef.current = 0;
+          clearLiveKitQualityTimer();
+          clearLiveKitRetryTimer();
           sfuActiveRef.current = true;
           setSfuActive(true);
           setHasUnstablePeer(false);
+          setLocalNetworkQuality('good');
           syncLiveKitSubscriptions();
           syncLiveKitLocalTracks();
           rebuildLiveKitRemoteStreams();
@@ -1144,9 +1306,28 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           syncLiveKitSubscriptions();
         });
 
-        lkRoom.on(RoomEvent.TrackSubscribed, () => {
+        lkRoom.on(RoomEvent.TrackSubscribed, (track) => {
           if (livekitRoomRef.current !== lkRoom) return;
+          if (track.kind === Track.Kind.Audio && !lkRoom.canPlaybackAudio) {
+            void lkRoom
+              .startAudio()
+              .then(() => {
+                if (livekitRoomRef.current === lkRoom) {
+                  setAudioPlaybackBlocked(!lkRoom.canPlaybackAudio);
+                }
+              })
+              .catch(() => {
+                if (livekitRoomRef.current === lkRoom) {
+                  setAudioPlaybackBlocked(true);
+                }
+              });
+          }
           rebuildLiveKitRemoteStreams();
+        });
+
+        lkRoom.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+          if (livekitRoomRef.current !== lkRoom) return;
+          setAudioPlaybackBlocked(!lkRoom.canPlaybackAudio);
         });
 
         lkRoom.on(RoomEvent.TrackUnsubscribed, () => {
@@ -1172,13 +1353,37 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
         lkRoom.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
           if (livekitRoomRef.current !== lkRoom) return;
           if (participant.identity !== targetPeerId) return;
-          if (quality === ConnectionQuality.Lost) {
-            setLocalNetworkQuality('very-low');
-          } else if (quality === ConnectionQuality.Poor) {
-            setLocalNetworkQuality('low');
-          } else if (quality === ConnectionQuality.Good || quality === ConnectionQuality.Excellent) {
+
+          if (quality === ConnectionQuality.Good || quality === ConnectionQuality.Excellent) {
+            clearLiveKitQualityTimer();
             setLocalNetworkQuality('good');
+            return;
           }
+
+          if (quality === ConnectionQuality.Unknown) {
+            return;
+          }
+
+          // Ignore transient initial Poor/Lost reports while ICE/DTLS/tracks settle after joining
+          const msSinceConnect = Date.now() - livekitConnectedAtRef.current;
+          const baseDelayMs = quality === ConnectionQuality.Lost ? 3800 : 3200;
+          const graceRemainingMs = Math.max(0, 6000 - msSinceConnect);
+          const delayMs = Math.max(baseDelayMs, graceRemainingMs);
+          const nextLevel: NetworkQualityLevel =
+            quality === ConnectionQuality.Lost ? 'very-low' : 'low';
+
+          clearLiveKitQualityTimer();
+          livekitQualityTimerRef.current = window.setTimeout(() => {
+            livekitQualityTimerRef.current = null;
+            if (livekitRoomRef.current !== lkRoom) return;
+            if (lkRoom.state !== LkConnectionState.Connected) return;
+            const currentQ = lkRoom.localParticipant.connectionQuality;
+            if (currentQ === ConnectionQuality.Poor) {
+              setLocalNetworkQuality('low');
+            } else if (currentQ === ConnectionQuality.Lost) {
+              setLocalNetworkQuality(nextLevel);
+            }
+          }, delayMs);
         });
 
         lkRoom.on(RoomEvent.Reconnecting, () => {
@@ -1188,7 +1393,12 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
 
         lkRoom.on(RoomEvent.Reconnected, () => {
           if (livekitRoomRef.current !== lkRoom) return;
+          livekitConnectedAtRef.current = Date.now();
+          livekitRetryAttemptRef.current = 0;
+          clearLiveKitQualityTimer();
+          clearLiveKitRetryTimer();
           setHasUnstablePeer(false);
+          setLocalNetworkQuality('good');
           syncLiveKitSubscriptions();
           syncLiveKitLocalTracks();
           rebuildLiveKitRemoteStreams();
@@ -1196,14 +1406,23 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
 
         lkRoom.on(RoomEvent.Disconnected, () => {
           if (livekitRoomRef.current !== lkRoom) return;
+          clearLiveKitQualityTimer();
           livekitRoomRef.current = null;
+          livekitRoomKeyRef.current = '';
+          livekitConnectedAtRef.current = 0;
           livekitStreamCacheRef.current.clear();
-          setHasUnstablePeer(false);
+          setLocalNetworkQuality('good');
+          if (joinedRef.current && serverSfuEnabledRef.current) {
+            scheduleLiveKitRetry();
+          } else {
+            sfuActiveRef.current = false;
+            setSfuActive(false);
+            setHasUnstablePeer(false);
+          }
         });
 
         livekitRoomRef.current = lkRoom;
-        sfuActiveRef.current = true;
-        setSfuActive(true);
+        livekitRoomKeyRef.current = targetKey;
 
         await lkRoom.connect(data.url, data.token, { autoSubscribe: false });
         if (livekitSessionVersionRef.current !== sessionVersion) {
@@ -1212,11 +1431,43 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           return;
         }
 
-        void lkRoom.startAudio().catch(() => undefined);
+        livekitConnectedAtRef.current = Date.now();
+        livekitRetryAttemptRef.current = 0;
+        clearLiveKitRetryTimer();
+        sfuActiveRef.current = true;
+        setSfuActive(true);
+        setHasUnstablePeer(false);
+        setLocalNetworkQuality('good');
+        lkRoom
+          .startAudio()
+          .then(() => {
+            if (livekitRoomRef.current === lkRoom) {
+              setAudioPlaybackBlocked(!lkRoom.canPlaybackAudio);
+            }
+          })
+          .catch(() => {
+            if (livekitRoomRef.current === lkRoom) {
+              setAudioPlaybackBlocked(true);
+            }
+            const unlockOnGesture = () => {
+              window.removeEventListener('pointerdown', unlockOnGesture);
+              window.removeEventListener('keydown', unlockOnGesture);
+              window.removeEventListener('touchstart', unlockOnGesture);
+              if (livekitRoomRef.current === lkRoom && lkRoom.state === LkConnectionState.Connected) {
+                void lkRoom
+                  .startAudio()
+                  .then(() => setAudioPlaybackBlocked(!lkRoom.canPlaybackAudio))
+                  .catch(() => undefined);
+              }
+            };
+            window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+            window.addEventListener('keydown', unlockOnGesture, { passive: true });
+            window.addEventListener('touchstart', unlockOnGesture, { passive: true });
+          });
         syncLiveKitSubscriptions();
         syncLiveKitLocalTracks();
         rebuildLiveKitRemoteStreams();
-      } catch {
+      } catch (err) {
         if (livekitRoomRef.current) {
           try {
             livekitRoomRef.current.removeAllListeners();
@@ -1225,12 +1476,28 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
             // ignore
           }
           livekitRoomRef.current = null;
+          livekitRoomKeyRef.current = '';
         }
-        fallbackToMesh();
+        const errMsg = err instanceof Error ? err.message : String(err || '');
+        const isAuthFailure = /401|403|invalid token|unauthorized|forbidden/i.test(errMsg);
+        if (!isAuthFailure && serverSfuEnabledRef.current && joinedRef.current) {
+          scheduleLiveKitRetry();
+        } else {
+          fallbackToMesh();
+        }
       }
     },
-    [closePeerConnection, rebuildLiveKitRemoteStreams, syncLiveKitLocalTracks, syncLiveKitSubscriptions],
+    [
+      clearLiveKitQualityTimer,
+      clearLiveKitRetryTimer,
+      closePeerConnection,
+      rebuildLiveKitRemoteStreams,
+      syncLiveKitLocalTracks,
+      syncLiveKitSubscriptions,
+    ],
   );
+
+  startLiveKitSessionRef.current = startLiveKitSession;
 
   // Re-sync local camera/mic/screen tracks whenever tracks or screen stream change
   useEffect(() => {
@@ -1272,18 +1539,26 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       setLocalNetworkQuality('good');
       return;
     }
-    if (sfuActive) {
+    if (sfuActive || livekitRoomRef.current) {
       return;
     }
 
     let degradeStreak = 0;
     let recoverStreak = 0;
+    let warmupPollsRemaining = 2; // Grace period (~5s) while initial ICE/GCC bitrate ramps up
 
     const checkStats = async () => {
-      const peers = Array.from(peersRef.current.values());
-      if (peers.length === 0) {
+      if (sfuActiveRef.current || livekitRoomRef.current) return;
+
+      const connectedPeers = Array.from(peersRef.current.values()).filter(
+        (st) =>
+          st.pc.connectionState !== 'closed' &&
+          (st.pc.iceConnectionState === 'connected' || st.pc.iceConnectionState === 'completed'),
+      );
+      if (connectedPeers.length === 0) {
         degradeStreak = 0;
         recoverStreak = 0;
+        warmupPollsRemaining = 2;
         setLocalNetworkQuality('good');
         return;
       }
@@ -1292,10 +1567,10 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       let maxLossRatio = 0;
       let minAvailBitrate = Number.POSITIVE_INFINITY;
       let anyBwLimited = false;
+      let hasActiveVideoOut = false;
 
-      for (const peerState of peers) {
+      for (const peerState of connectedPeers) {
         const pc = peerState.pc;
-        if (pc.connectionState === 'closed') continue;
         try {
           const stats = await pc.getStats();
           let outSent = 0;
@@ -1317,10 +1592,14 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
             } else if (report.type === 'outbound-rtp') {
               const out = report as RTCOutboundRtpStreamStats & {
                 isRemote?: boolean;
+                kind?: string;
                 qualityLimitationReason?: string;
                 retransmittedPacketsSent?: number;
               };
               if (!out.isRemote) {
+                if (out.kind === 'video') {
+                  hasActiveVideoOut = true;
+                }
                 if (out.qualityLimitationReason === 'bandwidth') {
                   anyBwLimited = true;
                 }
@@ -1339,12 +1618,12 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           if (peerState.prevStats) {
             const dOutSent = Math.max(0, outSent - peerState.prevStats.outboundSent);
             const dOutRetrans = Math.max(0, outRetrans - peerState.prevStats.outboundRetransmitted);
-            if (dOutSent >= 20) {
+            if (dOutSent >= 25) {
               maxLossRatio = Math.max(maxLossRatio, dOutRetrans / dOutSent);
             }
             const dInRecv = Math.max(0, inRecv - peerState.prevStats.inboundReceived);
             const dInLost = Math.max(0, inLost - peerState.prevStats.inboundLost);
-            if (dInRecv + dInLost >= 20) {
+            if (dInRecv + dInLost >= 25) {
               maxLossRatio = Math.max(maxLossRatio, dInLost / (dInRecv + dInLost));
             }
           }
@@ -1360,19 +1639,24 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
         }
       }
 
+      if (warmupPollsRemaining > 0) {
+        warmupPollsRemaining -= 1;
+        return;
+      }
+
       const hasAvailBitrate = Number.isFinite(minAvailBitrate);
       let sample: NetworkQualityLevel = 'good';
+      // Judge quality primarily by real RTT & packet loss (never by self-capped encoder bitrate alone)
       if (
-        maxRtt >= 0.65 ||
-        maxLossRatio >= 0.08 ||
-        (hasAvailBitrate && minAvailBitrate < 480_000)
+        maxRtt >= 0.75 ||
+        maxLossRatio >= 0.12 ||
+        (hasActiveVideoOut && hasAvailBitrate && minAvailBitrate < 120_000 && (maxRtt >= 0.25 || maxLossRatio >= 0.03))
       ) {
         sample = 'very-low';
       } else if (
-        maxRtt >= 0.32 ||
-        maxLossRatio >= 0.03 ||
-        anyBwLimited ||
-        (hasAvailBitrate && minAvailBitrate < 950_000)
+        maxRtt >= 0.35 ||
+        maxLossRatio >= 0.04 ||
+        (anyBwLimited && (maxRtt >= 0.22 || maxLossRatio >= 0.02))
       ) {
         sample = 'low';
       }
@@ -1392,7 +1676,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       } else if (sampleRank < curRank) {
         degradeStreak = 0;
         recoverStreak += 1;
-        if (recoverStreak >= 3) {
+        if (recoverStreak >= 2) {
           recoverStreak = 0;
           const nextLevel: NetworkQualityLevel = current === 'very-low' ? 'low' : 'good';
           setLocalNetworkQuality(nextLevel);
@@ -1407,7 +1691,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       void checkStats();
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [joined]);
+  }, [joined, sfuActive]);
 
   // Report local network quality to room participants
   useEffect(() => {
@@ -1456,14 +1740,103 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
 
     let closedByUser = false;
     let reconnectTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let pongTimeoutTimer: number | null = null;
+    let hasConnectedOnce = false;
+    let reconnectingAfterDrop = false;
+
+    const clearPongWatchdog = () => {
+      if (pongTimeoutTimer !== null) {
+        window.clearTimeout(pongTimeoutTimer);
+        pongTimeoutTimer = null;
+      }
+    };
+
+    const clearHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      clearPongWatchdog();
+    };
+
+    const scheduleReconnect = (delayMs = 1500) => {
+      if (closedByUser) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (!closedByUser) {
+          connect();
+        }
+      }, delayMs);
+    };
+
+    const sendPingWithWatchdog = (timeoutMs = 10000, enforceWatchdog = true) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+      } catch {
+        ws.close();
+        return;
+      }
+      if (enforceWatchdog && pongTimeoutTimer === null) {
+        pongTimeoutTimer = window.setTimeout(() => {
+          pongTimeoutTimer = null;
+          if (closedByUser || wsRef.current !== ws) return;
+          if (document.visibilityState !== 'visible') return;
+          // Socket went half-open / unresponsive while foregrounded; force clean reconnect
+          reconnectingAfterDrop = true;
+          setConnectionState('disconnected');
+          try {
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            ws.close();
+          } catch {
+            // ignore
+          }
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          scheduleReconnect(150);
+        }, timeoutMs);
+      }
+    };
 
     const connect = () => {
+      if (closedByUser) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      clearHeartbeat();
+
+      const prevWs = wsRef.current;
+      if (prevWs) {
+        prevWs.onopen = null;
+        prevWs.onmessage = null;
+        prevWs.onerror = null;
+        prevWs.onclose = null;
+        if (prevWs.readyState === WebSocket.OPEN || prevWs.readyState === WebSocket.CONNECTING) {
+          try {
+            prevWs.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+
       setConnectionState('connecting');
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (closedByUser || wsRef.current !== ws) return;
         setConnectionState('connected');
         lastVisibleKeyRef.current = '';
         const status = latestStatusRef.current;
@@ -1479,11 +1852,20 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
             screenSharing: status.screenSharing,
             handRaised: status.handRaised,
             networkQuality: localNetworkQualityRef.current,
+            isCreator: isCreatorRef.current,
+            userUid: userUidRef.current,
           }),
         );
+        // Always ping every 15s (even when tab is minimized/backgrounded) so active participants never drop
+        heartbeatTimer = window.setInterval(() => {
+          if (closedByUser || wsRef.current !== ws) return;
+          const isVisible = document.visibilityState === 'visible';
+          sendPingWithWatchdog(10000, isVisible);
+        }, 15000);
       };
 
       ws.onmessage = async (event) => {
+        if (closedByUser || wsRef.current !== ws) return;
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(event.data as string);
@@ -1492,8 +1874,18 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
         }
 
         const type = msg.type;
+        if (type === 'pong') {
+          clearPongWatchdog();
+          return;
+        }
+
         if (type === 'room:error') {
+          const code = typeof msg.code === 'string' ? msg.code : '';
+          if (code === 'NOT_HOST') {
+            return;
+          }
           closedByUser = true;
+          clearHeartbeat();
           const errMessage =
             typeof msg.message === 'string' && msg.message.trim()
               ? msg.message
@@ -1506,12 +1898,16 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
         }
 
         if (type === 'room:state') {
+          const isRecovering = hasConnectedOnce && reconnectingAfterDrop;
+          hasConnectedOnce = true;
+          reconnectingAfterDrop = false;
           const list = (msg.participants as Participant[]) || [];
           setParticipants(list);
           if (msg.turnConfig && typeof msg.turnConfig === 'object') {
             serverTurnConfigRef.current = msg.turnConfig as TurnConfig;
           }
           setRoomHasPassword(Boolean(msg.hasPassword));
+          setHostPeerId(typeof msg.hostPeerId === 'string' ? msg.hostPeerId : null);
           setRelayedScreen((msg.screenRelay as RelayedScreenFrame | null) || null);
           setSharedSnapshot((msg.sharedSnapshot as SharedSnapshot | null) || null);
           setSharedDocument((msg.sharedDocument as SharedDocumentMeta | null) || null);
@@ -1528,11 +1924,18 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           setMessages((msg.messages as ChatMessage[]) || []);
 
           const remoteSfuStatus = msg.sfuStatus as SfuPublicStatus | undefined;
+          serverSfuEnabledRef.current = Boolean(remoteSfuStatus?.enabled);
           if (remoteSfuStatus?.enabled) {
             void startLiveKitSession(roomId, peerId);
           } else {
             if (sfuActiveRef.current || livekitRoomRef.current) {
               void disconnectLiveKit(true);
+            }
+            const activePeerIds = new Set(list.map((p) => p.id));
+            for (const staleId of Array.from(peersRef.current.keys())) {
+              if (!activePeerIds.has(staleId)) {
+                closePeerConnection(staleId);
+              }
             }
             for (const p of list) {
               if (p.id !== peerId) {
@@ -1546,7 +1949,8 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
                     cs === 'disconnected' ||
                     ics === 'failed' ||
                     ics === 'closed' ||
-                    ics === 'disconnected'
+                    ics === 'disconnected' ||
+                    (isRecovering && ics !== 'connected' && ics !== 'completed')
                   ) {
                     closePeerConnection(p.id);
                     ensurePeerConnection(p.id);
@@ -1573,6 +1977,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
 
         if (type === 'rtc:sfu-status') {
           const remoteSfuStatus = msg.sfuStatus as SfuPublicStatus | undefined;
+          serverSfuEnabledRef.current = Boolean(remoteSfuStatus?.enabled);
           if (remoteSfuStatus?.enabled) {
             void startLiveKitSession(roomId, peerId);
           } else {
@@ -1661,10 +2066,41 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           return;
         }
 
+        if (type === 'room:host-changed') {
+          setHostPeerId(typeof msg.hostPeerId === 'string' ? msg.hostPeerId : null);
+          return;
+        }
+
+        if (type === 'room:ended') {
+          closedByUser = true;
+          setRelayedScreen(null);
+          setSharedSnapshot(null);
+          setSharedDocument(null);
+          setRemoteScreenStreams(new Map());
+          setRemoteStreams(new Map());
+          const byName = typeof msg.byName === 'string' ? msg.byName : undefined;
+          onRoomEndedRef.current?.(byName);
+          return;
+        }
+
         if (type === 'participant:left') {
           const leftId = msg.peerId as string;
           if (!leftId) return;
           setParticipants((prev) => prev.filter((p) => p.id !== leftId));
+          setRelayedScreen((prev) => (prev?.senderId === leftId ? null : prev));
+          setSharedSnapshot((prev) => (prev?.senderId === leftId ? null : prev));
+          setRemoteScreenStreams((prev) => {
+            if (!prev.has(leftId)) return prev;
+            const next = new Map(prev);
+            next.delete(leftId);
+            return next;
+          });
+          setRemoteStreams((prev) => {
+            if (!prev.has(leftId)) return prev;
+            const next = new Map(prev);
+            next.delete(leftId);
+            return next;
+          });
           if (sfuActiveRef.current) {
             livekitStreamCacheRef.current.delete(leftId);
             rebuildLiveKitRemoteStreams();
@@ -1695,7 +2131,19 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
         }
 
         if (type === 'screen:relay-stop') {
-          setRelayedScreen(null);
+          const stoppedId = typeof msg.senderId === 'string' ? msg.senderId : '';
+          setRelayedScreen((prev) => (!stoppedId || prev?.senderId === stoppedId ? null : prev));
+          if (stoppedId) {
+            setParticipants((prev) =>
+              prev.map((p) => (p.id === stoppedId ? { ...p, screenSharing: false } : p)),
+            );
+            setRemoteScreenStreams((prev) => {
+              if (!prev.has(stoppedId)) return prev;
+              const next = new Map(prev);
+              next.delete(stoppedId);
+              return next;
+            });
+          }
           return;
         }
 
@@ -1780,6 +2228,20 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
             onIncomingTtsNotice?.({ senderName, text });
             playUnaryWavAudio(
               audioBase64,
+              ttsAudioBridgeRef.current.audioCtx,
+              ttsAudioBridgeRef.current.mixerDest,
+            ).catch(() => undefined);
+          }
+          return;
+        }
+
+        if (type === 'recording:notice') {
+          const event = msg.event === 'start' ? 'start' : msg.event === 'stop' ? 'stop' : null;
+          if (event) {
+            const cueUrl =
+              event === 'start' ? RECORDING_START_SOUND_URL : RECORDING_STOP_SOUND_URL;
+            void playPublicAudioCue(
+              cueUrl,
               ttsAudioBridgeRef.current.audioCtx,
               ttsAudioBridgeRef.current.mixerDest,
             ).catch(() => undefined);
@@ -1878,56 +2340,105 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
         }
       };
 
-      ws.onclose = () => {
-        if (closedByUser) return;
+      ws.onclose = (ev) => {
+        clearHeartbeat();
+        if (closedByUser || wsRef.current !== ws) return;
+        wsRef.current = null;
+        reconnectingAfterDrop = true;
         setConnectionState('disconnected');
-        reconnectTimer = window.setTimeout(connect, 2000);
+        if (ev.code === 4001) return;
+        scheduleReconnect(1800);
       };
+    };
+
+    const recoverForegroundConnection = () => {
+      if (closedByUser) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        reconnectingAfterDrop = true;
+        connect();
+      } else if (ws.readyState === WebSocket.OPEN) {
+        sendPingWithWatchdog(3500, document.visibilityState === 'visible');
+      }
+
+      if (serverSfuEnabledRef.current) {
+        const lkRoom = livekitRoomRef.current;
+        if (!lkRoom || lkRoom.state === LkConnectionState.Disconnected) {
+          void startLiveKitSession(roomId, peerId);
+        } else if (lkRoom.state === LkConnectionState.Connected) {
+          syncLiveKitSubscriptions();
+          syncLiveKitLocalTracks();
+          rebuildLiveKitRemoteStreams();
+        }
+      } else {
+        for (const peerState of peersRef.current.values()) {
+          const cs = peerState.pc.connectionState;
+          const ics = peerState.pc.iceConnectionState;
+          if (cs === 'disconnected' || cs === 'failed' || ics === 'disconnected' || ics === 'failed') {
+            try {
+              peerState.pc.restartIce();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
     };
 
     const handleOnline = () => {
       setIsOnline(true);
-      const ws = wsRef.current;
-      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-        if (reconnectTimer !== null) {
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        connect();
-      }
-      for (const peerState of peersRef.current.values()) {
-        const cs = peerState.pc.connectionState;
-        const ics = peerState.pc.iceConnectionState;
-        if (cs === 'disconnected' || cs === 'failed' || ics === 'disconnected' || ics === 'failed') {
-          try {
-            peerState.pc.restartIce();
-          } catch {
-            // ignore
-          }
-        }
-      }
+      recoverForegroundConnection();
     };
 
     const handleOffline = () => {
       setIsOnline(false);
     };
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        recoverForegroundConnection();
+      }
+    };
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('pageshow', recoverForegroundConnection);
+    window.addEventListener('focus', recoverForegroundConnection);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     connect();
 
     return () => {
+      const wasExplicitExit = !closedByUser;
       closedByUser = true;
+      serverSfuEnabledRef.current = false;
+      clearHeartbeat();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('pageshow', recoverForegroundConnection);
+      window.removeEventListener('focus', recoverForegroundConnection);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       for (const remotePeerId of Array.from(peersRef.current.keys())) {
         closePeerConnection(remotePeerId);
       }
       void disconnectLiveKit(true);
-      wsRef.current?.close();
+      const currentWs = wsRef.current;
       wsRef.current = null;
+      if (currentWs) {
+        if (wasExplicitExit && currentWs.readyState === WebSocket.OPEN) {
+          try {
+            currentWs.send(JSON.stringify({ type: 'room:leave' }));
+          } catch {
+            // ignore
+          }
+        }
+        currentWs.onopen = null;
+        currentWs.onmessage = null;
+        currentWs.onerror = null;
+        currentWs.onclose = null;
+        currentWs.close();
+      }
     };
   }, [
     joined,
@@ -2111,6 +2622,16 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     [sendWs],
   );
 
+  const sendRecordingNotice = useCallback(
+    (event: 'start' | 'stop') => {
+      sendWs({
+        type: 'recording:notice',
+        event,
+      });
+    },
+    [sendWs],
+  );
+
   const sendScreenRelayFrame = useCallback(
     (payload: { dataUrl: string; width: number; height: number; fpsMode: 'static' | 'motion' }): boolean => {
       const ws = wsRef.current;
@@ -2132,6 +2653,10 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     setRelayedScreen((prev) => (prev?.senderId === peerId ? null : prev));
     sendWs({ type: 'screen:relay-stop' });
   }, [peerId, sendWs]);
+
+  const endMeetingForAll = useCallback(() => {
+    sendWs({ type: 'room:end-all', isCreator: isCreatorRef.current });
+  }, [sendWs]);
 
   const updateVisiblePeers = useCallback(
     (visibleIds: string[]) => {
@@ -2157,8 +2682,30 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     hasUnstablePeer ||
     !isOnline;
 
+  const unlockAudio = useCallback(() => {
+    const lkRoom = livekitRoomRef.current;
+    if (lkRoom && lkRoom.state === LkConnectionState.Connected) {
+      void lkRoom
+        .startAudio()
+        .then(() => setAudioPlaybackBlocked(!lkRoom.canPlaybackAudio))
+        .catch(() => undefined);
+    } else {
+      setAudioPlaybackBlocked(false);
+    }
+    if (typeof document !== 'undefined') {
+      const els = document.querySelectorAll('audio[data-remote-audio="true"]');
+      els.forEach((node) => {
+        const audio = node as HTMLAudioElement;
+        if (audio.srcObject && audio.paused) {
+          void audio.play().catch(() => undefined);
+        }
+      });
+    }
+  }, []);
+
   return {
     participants,
+    hostPeerId,
     relayedScreen,
     sharedSnapshot,
     sharedDocument,
@@ -2179,6 +2726,8 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     remoteScreenStreams,
     peerConnectionStates,
     screenRevision,
+    audioPlaybackBlocked,
+    unlockAudio,
     mediaTransport: (sfuActive ? 'livekit' : 'p2p-mesh') as 'livekit' | 'p2p-mesh',
     sendChatMessage,
     shareSnapshot,
@@ -2189,8 +2738,10 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     removeAnnotationStroke,
     clearAnnotations,
     broadcastTtsAudio,
+    sendRecordingNotice,
     sendScreenRelayFrame,
     stopScreenRelay,
+    endMeetingForAll,
     updateVisiblePeers,
   };
 }

@@ -4,6 +4,7 @@ import { PreJoinLobby } from './components/PreJoinLobby';
 import { MeetingRoom } from './components/MeetingRoom';
 import { DomainTransitionOverlay, type DomainTransitionPreviewMode } from './components/DomainTransitionOverlay';
 import { SiteAnnouncementOverlay } from './components/SiteAnnouncementOverlay';
+import { AppDownloadModal } from './components/AppDownloadModal';
 import { useMeetingRoom } from './hooks/useMeetingRoom';
 import { useMeetingRecorder } from './hooks/useMeetingRecorder';
 import { useVirtualBackground } from './hooks/useVirtualBackground';
@@ -12,15 +13,20 @@ import {
   activateScheduledMeeting,
   addMeetingNote,
   auth,
+  completeGoogleRedirectSignIn,
   createMeetingRecord,
   deleteMeetingNote,
   deleteMeetingRecord,
   endMeetingRecord,
+  fetchAppDownloadsConfig,
   fetchDomainTransitionConfig,
   fetchMeetingNotes,
   fetchSfuServerConfig,
   fetchSiteAnnouncementConfig,
+  fetchTurnServerConfig,
   fetchUserMeetings,
+  formatGoogleAuthError,
+  isGoogleRedirectPending,
   sanitizeRoomCodeForDb,
   signInWithGoogle,
   signOutGoogle,
@@ -28,6 +34,7 @@ import {
   updateMeetingParticipantCount,
 } from './firebase';
 import type {
+  AppDownloadsConfig,
   CameraAspectRatio,
   DomainTransitionConfig,
   EffectivePresentationLayout,
@@ -38,7 +45,12 @@ import type {
   SiteAnnouncementConfig,
   VirtualBgMode,
 } from './types';
-import { generateRoomCode } from './utils/audio';
+import {
+  RECORDING_START_SOUND_URL,
+  RECORDING_STOP_SOUND_URL,
+  generateRoomCode,
+  playPublicAudioCue,
+} from './utils/audio';
 import {
   buildInviteUrl,
   deleteGuestMeeting,
@@ -114,13 +126,7 @@ export default function App() {
   });
   const langRef = useRef<AppLang>(lang);
   langRef.current = lang;
-  const [name, setName] = useState(() => {
-    try {
-      return window.localStorage.getItem(LANG_STORAGE_KEY) === 'en' ? 'Participant' : 'Peserta';
-    } catch {
-      return 'Peserta';
-    }
-  });
+  const [name, setName] = useState('');
   const [roomCode, setRoomCode] = useState(() => incomingInvite?.roomCode || generateRoomCode());
   const [roomPassword, setRoomPassword] = useState('');
   const [meetingTitle, setMeetingTitle] = useState(() => incomingInvite?.title || '');
@@ -221,8 +227,12 @@ export default function App() {
   const [previewTransitionDraft, setPreviewTransitionDraft] = useState<DomainTransitionConfig | null>(null);
   const [siteAnnouncement, setSiteAnnouncement] = useState<SiteAnnouncementConfig | null>(null);
   const [previewAnnouncementDraft, setPreviewAnnouncementDraft] = useState<SiteAnnouncementConfig | null>(null);
+  const [appDownloads, setAppDownloads] = useState<AppDownloadsConfig | null>(null);
+  const [appDownloadModalOpen, setAppDownloadModalOpen] = useState(false);
+  const [isRoomCreator, setIsRoomCreator] = useState(false);
   const [openAdminTrigger, setOpenAdminTrigger] = useState(0);
   const lastAuthDisplayNameRef = useRef<string | null>(null);
+  const onRoomEndedRef = useRef<(byName?: string) => void>(() => undefined);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -247,24 +257,37 @@ export default function App() {
   }, []);
 
   const handleToggleLang = useCallback(() => {
-    setLang((prev) => {
-      const next: AppLang = prev === 'id' ? 'en' : 'id';
-      setName((curr) => {
-        if (curr === 'Peserta' && next === 'en') return 'Participant';
-        if (curr === 'Participant' && next === 'id') return 'Peserta';
-        return curr;
-      });
-      return next;
-    });
+    setLang((prev) => (prev === 'id' ? 'en' : 'id'));
   }, []);
 
   useEffect(() => {
-    void fetchDomainTransitionConfig().then((cfg) => {
-      if (cfg) setDomainTransition(cfg);
-    });
-    void fetchSiteAnnouncementConfig().then((cfg) => {
-      if (cfg) setSiteAnnouncement(cfg);
-    });
+    let active = true;
+    const loadPublicConfigs = () => {
+      void fetchDomainTransitionConfig()
+        .then((cfg) => {
+          if (active && cfg) setDomainTransition(cfg);
+        })
+        .catch(() => undefined);
+      void fetchSiteAnnouncementConfig()
+        .then((cfg) => {
+          if (active && cfg) setSiteAnnouncement(cfg);
+        })
+        .catch(() => undefined);
+      void fetchAppDownloadsConfig()
+        .then((cfg) => {
+          if (active && cfg) setAppDownloads(cfg);
+        })
+        .catch(() => undefined);
+    };
+    loadPublicConfigs();
+    const retryTimer = window.setTimeout(loadPublicConfigs, 3000);
+    const onOnline = () => loadPublicConfigs();
+    window.addEventListener('online', onOnline);
+    return () => {
+      active = false;
+      window.clearTimeout(retryTimer);
+      window.removeEventListener('online', onOnline);
+    };
   }, []);
 
   const localStream = stableLocalStreamRef.current;
@@ -280,42 +303,86 @@ export default function App() {
     cameraAspect: isPcDevice ? cameraAspect : '16:9',
   });
 
-  // Auth readiness gate
+  // Auth readiness gate + handle redirect sign-in result
   useEffect(() => {
+    let active = true;
+    let redirectCheckSettled = false;
+    let latestAuthUser: User | null | undefined = undefined;
+    const pendingRedirect = isGoogleRedirectPending();
+    if (pendingRedirect) {
+      setAuthBusy(true);
+    }
+
+    const applyAuthUser = (nextUser: User | null) => {
+      if (!active) return;
+      setUser(nextUser);
+      setAuthReady(true);
+      if (nextUser) {
+        setAuthError(null);
+        setAuthBusy(false);
+        const nextAuthName = nextUser.displayName?.trim() || null;
+        if (nextAuthName) {
+          setName((prev) => (!prev.trim() || prev === lastAuthDisplayNameRef.current ? nextAuthName : prev));
+        }
+        lastAuthDisplayNameRef.current = nextAuthName;
+        void syncUserProfile(nextUser).catch(() => undefined);
+      } else {
+        const prevAuthName = lastAuthDisplayNameRef.current;
+        lastAuthDisplayNameRef.current = null;
+        if (prevAuthName) {
+          setName((prev) => (prev === prevAuthName ? '' : prev));
+        }
+        setSavedMeetings([]);
+        setActiveMeetingId(null);
+        setNotes([]);
+      }
+    };
+
+    void completeGoogleRedirectSignIn()
+      .then((redirectUser) => {
+        if (!active) return;
+        redirectCheckSettled = true;
+        if (redirectUser) {
+          applyAuthUser(redirectUser);
+        } else {
+          if (latestAuthUser === null) {
+            applyAuthUser(null);
+          } else if (latestAuthUser === undefined) {
+            applyAuthUser(auth.currentUser);
+          }
+          setAuthBusy(false);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        redirectCheckSettled = true;
+        setAuthError(formatGoogleAuthError(err, langRef.current));
+        setAuthReady(true);
+        setAuthBusy(false);
+      });
+
     const unsub = onAuthStateChanged(
       auth,
       (nextUser) => {
-        setUser(nextUser);
-        setAuthReady(true);
-        if (nextUser) {
-          const nextAuthName = nextUser.displayName?.trim() || null;
-          if (nextAuthName) {
-            setName((prev) =>
-              prev === 'Peserta' || prev === 'Participant' || !prev.trim() || prev === lastAuthDisplayNameRef.current
-                ? nextAuthName
-                : prev,
-            );
+        latestAuthUser = nextUser;
+        if (nextUser || redirectCheckSettled) {
+          applyAuthUser(nextUser);
+          if (redirectCheckSettled) {
+            setAuthBusy(false);
           }
-          lastAuthDisplayNameRef.current = nextAuthName;
-          void syncUserProfile(nextUser).catch(() => undefined);
-        } else {
-          const prevAuthName = lastAuthDisplayNameRef.current;
-          lastAuthDisplayNameRef.current = null;
-          if (prevAuthName) {
-            setName((prev) =>
-              prev === prevAuthName ? (langRef.current === 'en' ? 'Participant' : 'Peserta') : prev,
-            );
-          }
-          setSavedMeetings([]);
-          setActiveMeetingId(null);
-          setNotes([]);
         }
       },
-      () => {
+      (err) => {
+        if (!active) return;
+        setAuthError(formatGoogleAuthError(err, langRef.current));
         setAuthReady(true);
+        setAuthBusy(false);
       },
     );
-    return unsub;
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   const loadMeetings = useCallback(async (uid: string) => {
@@ -338,12 +405,53 @@ export default function App() {
     let active = true;
     void (async () => {
       try {
-        const statusRes = await fetch('/api/livekit/status');
-        if (!active || !statusRes.ok) return;
-        const statusData = (await statusRes.json()) as { source?: 'env' | 'admin' | 'none' };
-        if (statusData.source && statusData.source !== 'none') return;
+        const [statusRes, turnRes] = await Promise.all([
+          fetch('/api/livekit/status').catch(() => null),
+          fetch('/api/turn-config').catch(() => null),
+        ]);
+        if (!active) return;
+
+        if (turnRes && turnRes.ok) {
+          const turnData = (await turnRes.json().catch(() => null)) as {
+            turnConfig?: { url?: string } | null;
+          } | null;
+          if (!turnData?.turnConfig?.url) {
+            const storedTurn = await fetchTurnServerConfig().catch(() => null);
+            if (active && storedTurn && storedTurn.url) {
+              await fetch('/api/admin/turn-config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(storedTurn),
+              }).catch(() => undefined);
+            }
+          }
+        }
+
+        if (!statusRes || !statusRes.ok) return;
+        const statusData = (await statusRes.json()) as {
+          enabled?: boolean;
+          url?: string;
+          source?: 'env' | 'admin' | 'none';
+          authValid?: boolean;
+        };
         const stored = await fetchSfuServerConfig();
         if (!active || !stored || !stored.url || !stored.apiKey || !stored.apiSecret) return;
+
+        const envBlockedButValid =
+          statusData.source === 'env' &&
+          statusData.authValid !== false &&
+          Boolean(stored.enabled) &&
+          statusData.url === stored.url;
+        if (envBlockedButValid) return;
+
+        if (
+          statusData.source === 'admin' &&
+          Boolean(statusData.enabled) === Boolean(stored.enabled) &&
+          statusData.url === (stored.enabled ? stored.url : '') &&
+          statusData.authValid !== false
+        ) {
+          return;
+        }
         const token = await user.getIdToken();
         if (!active || !token) return;
         await fetch('/api/admin/livekit-config', {
@@ -371,16 +479,25 @@ export default function App() {
   const handleSignIn = useCallback(async () => {
     setAuthBusy(true);
     setAuthError(null);
+    let navigatingAway = false;
     try {
-      await signInWithGoogle();
+      const mode = await signInWithGoogle();
+      if (mode === 'redirect') {
+        navigatingAway = true;
+        window.setTimeout(() => {
+          setAuthBusy(false);
+        }, 10000);
+      }
     } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : tr(langRef.current, 'Gagal masuk dengan Google.', 'Failed to sign in with Google.'),
-      );
+      const code = (err as { code?: string } | null)?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      setAuthError(formatGoogleAuthError(err, langRef.current));
     } finally {
-      setAuthBusy(false);
+      if (!navigatingAway) {
+        setAuthBusy(false);
+      }
     }
   }, []);
 
@@ -877,7 +994,7 @@ export default function App() {
     roomId: roomCode,
     roomPassword,
     peerId,
-    name: name.trim() || (lang === 'en' ? 'Participant' : 'Peserta'),
+    name: name.trim(),
     lang,
     joined,
     camOn,
@@ -891,18 +1008,33 @@ export default function App() {
     mediaRevision,
     ttsAudioBridgeRef,
     onRoomError: onRoomErrorBridge,
+    isCreator: isRoomCreator || Boolean(user && activeMeetingId && savedMeetings.some((m) => m.id === activeMeetingId && m.ownerId === user.uid)),
+    userUid: user?.uid || '',
+    onRoomEnded: (byName) => onRoomEndedRef.current(byName),
   });
+
+  const sendRecordingNoticeRef = useRef<(event: 'start' | 'stop') => void>(() => undefined);
+  const handleRecordingStateSound = useCallback((event: 'start' | 'stop') => {
+    sendRecordingNoticeRef.current(event);
+    const cueUrl = event === 'start' ? RECORDING_START_SOUND_URL : RECORDING_STOP_SOUND_URL;
+    void playPublicAudioCue(
+      cueUrl,
+      ttsAudioBridgeRef.current.audioCtx,
+      ttsAudioBridgeRef.current.mixerDest,
+    ).catch(() => undefined);
+  }, []);
 
   sendRelayBridgeRef.current = room.sendScreenRelayFrame;
   stopRelayBridgeRef.current = room.stopScreenRelay;
+  sendRecordingNoticeRef.current = room.sendRecordingNotice;
 
   useEffect(() => {
     setScreenQualityTierState(room.screenQualityTier);
   }, [room.screenQualityTier]);
 
   useEffect(() => {
-    setScreenRelayMode(room.participants.length >= 50);
-  }, [room.participants.length]);
+    setScreenRelayMode(room.mediaTransport !== 'livekit' && room.participants.length >= 50);
+  }, [room.mediaTransport, room.participants.length]);
 
   useEffect(() => {
     (window as unknown as { __RAPAT_IN_ROOM__?: boolean }).__RAPAT_IN_ROOM__ = joined;
@@ -921,6 +1053,7 @@ export default function App() {
 
   const recorder = useMeetingRecorder({
     roomCode,
+    meetingTitle,
     localPeerId: peerId,
     localName: name,
     localCamOn: camOn,
@@ -938,6 +1071,7 @@ export default function App() {
     viewMode: roomViewState.viewMode,
     pinnedPeerId: roomViewState.pinnedPeerId,
     lang,
+    onRecordingStateSound: handleRecordingStateSound,
   });
 
   useEffect(() => {
@@ -1096,7 +1230,7 @@ export default function App() {
       if (room.sharedDocument) {
         room.clearDocument();
       }
-      setScreenRelayMode(room.participants.length >= 50);
+      setScreenRelayMode(room.mediaTransport !== 'livekit' && room.participants.length >= 50);
       setLocalScreenStream((prev) => {
         prev?.getTracks().forEach((t) => t.stop());
         return stream;
@@ -1446,6 +1580,17 @@ export default function App() {
       overrideSched?: number | null,
       overrideSchedEnd?: number | null,
     ) => {
+      const cleanName = name.trim();
+      if (!cleanName) {
+        setRoomError(
+          tr(
+            langRef.current,
+            'Wajib isi nama Anda terlebih dahulu sebelum masuk rapat.',
+            'Please enter your name before joining the meeting.',
+          ),
+        );
+        return;
+      }
       const cleanCode = sanitizeRoomCodeForDb(normalizeRoomInput(rawCode) || rawCode);
       const effectiveSched = overrideSched === null ? undefined : (overrideSched ?? scheduledAt);
       const effectiveSchedEnd = overrideSchedEnd === null ? undefined : (overrideSchedEnd ?? scheduledEndAt);
@@ -1465,11 +1610,12 @@ export default function App() {
       setJoined(true);
       void ensureMedia();
     },
-    [meetingTitle, scheduledAt, scheduledEndAt, ensureMedia],
+    [name, meetingTitle, scheduledAt, scheduledEndAt, ensureMedia],
   );
 
   const handleJoin = useCallback(
     (overrideRoomCode?: string) => {
+      setIsRoomCreator(false);
       joinWithCode(overrideRoomCode || roomCode);
     },
     [joinWithCode, roomCode],
@@ -1480,6 +1626,7 @@ export default function App() {
       const freshCode = overrideRoomCode
         ? sanitizeRoomCodeForDb(normalizeRoomInput(overrideRoomCode) || overrideRoomCode)
         : generateRoomCode();
+      setIsRoomCreator(true);
       setScheduledAt(undefined);
       setScheduledEndAt(undefined);
       joinWithCode(freshCode, undefined, meetingTitle, null, null);
@@ -1581,7 +1728,7 @@ export default function App() {
       const created = await addMeetingNote({
         meetingId: activeMeetingId,
         authorId: user.uid,
-        authorName: name.trim() || user.displayName || tr(langRef.current, 'Peserta', 'Participant'),
+        authorName: name.trim() || user.displayName || user.email || '-',
         content,
       });
       setNotes((prev) => [...prev, created]);
@@ -1598,30 +1745,50 @@ export default function App() {
     [activeMeetingId],
   );
 
-  const handleLeaveRoom = useCallback(() => {
-    if (recorder.isRecording) {
-      recorder.stopRecording('leave');
-    }
-    handleStopFullScreenShare();
-    stopAllMedia();
-    const docIdToEnd = activeMeetingId;
-    ensuringMeetingRef.current = false;
-    pendingDocRef.current = null;
-    setHandRaised(false);
-    setScreenRelayMode(false);
-    setRoomError(null);
-    setJoined(false);
-    setActiveMeetingId(null);
-    setNotes([]);
-    const wasSpectating = isSpectating;
-    setIsSpectating(false);
-    setName((prev) => prev.replace(/^\[Spectator\]\s*/, ''));
-    if (user && docIdToEnd && !wasSpectating) {
-      void endMeetingRecord(docIdToEnd)
-        .then(() => loadMeetings(user.uid))
-        .catch(() => undefined);
-    }
-  }, [recorder, handleStopFullScreenShare, stopAllMedia, activeMeetingId, user, isSpectating, loadMeetings]);
+  const handleLeaveRoom = useCallback(
+    (markMeetingEnded = false) => {
+      if (recorder.isRecording) {
+        recorder.stopRecording('leave');
+      }
+      handleStopFullScreenShare();
+      stopAllMedia();
+      const docIdToEnd = activeMeetingId;
+      ensuringMeetingRef.current = false;
+      pendingDocRef.current = null;
+      setHandRaised(false);
+      setScreenRelayMode(false);
+      setIsRoomCreator(false);
+      setRoomError(null);
+      setJoined(false);
+      setActiveMeetingId(null);
+      setNotes([]);
+      const wasSpectating = isSpectating;
+      setIsSpectating(false);
+      setName((prev) => prev.replace(/^\[Spectator\]\s*/, ''));
+      if (markMeetingEnded && user && docIdToEnd && !wasSpectating) {
+        void endMeetingRecord(docIdToEnd)
+          .then(() => loadMeetings(user.uid))
+          .catch(() => undefined);
+      }
+    },
+    [recorder, handleStopFullScreenShare, stopAllMedia, activeMeetingId, user, isSpectating, loadMeetings],
+  );
+
+  const handleEndMeetingAll = useCallback(() => {
+    room.endMeetingForAll();
+    handleLeaveRoom(true);
+  }, [room, handleLeaveRoom]);
+
+  onRoomEndedRef.current = (byName?: string) => {
+    setScheduleAutoEndNotice(
+      byName
+        ? tr(langRef.current, `Rapat telah diakhiri untuk semua peserta oleh ${byName}.`, `Meeting was ended for everyone by ${byName}.`)
+        : tr(langRef.current, 'Rapat telah diakhiri untuk semua peserta oleh host.', 'Meeting was ended for everyone by the host.'),
+    );
+    handleLeaveRoom(true);
+  };
+
+  const isHostOrCreator = room.hostPeerId ? room.hostPeerId === peerId : isRoomCreator;
 
   const scheduledAutoEndAt = useMemo(() => {
     if (!joined || !scheduledEndAt || scheduledEndAt <= 0) return undefined;
@@ -1641,12 +1808,16 @@ export default function App() {
             'Meeting was automatically closed after passing the maximum grace period (60 minutes after scheduled end time).',
           ),
         );
-        handleLeaveRoom();
+        if (isHostOrCreator) {
+          handleEndMeetingAll();
+        } else {
+          handleLeaveRoom(true);
+        }
       }
     };
     const timer = window.setInterval(checkAutoEnd, 15_000);
     return () => window.clearInterval(timer);
-  }, [joined, scheduledAutoEndAt, handleLeaveRoom]);
+  }, [joined, scheduledAutoEndAt, isHostOrCreator, handleEndMeetingAll, handleLeaveRoom]);
 
   if (!joined) {
     return (
@@ -1658,6 +1829,7 @@ export default function App() {
             setPreviewAnnouncementDraft(null);
             setOpenAdminTrigger((n) => n + 1);
           }}
+          isAdminUser={user?.email === 'ahmadghazi413@gmail.com'}
           lang={lang}
         />
         <DomainTransitionOverlay
@@ -1751,6 +1923,9 @@ export default function App() {
           }}
           onAnnouncementSaved={(cfg) => setSiteAnnouncement(cfg)}
           onPreviewAnnouncement={(draft) => setPreviewAnnouncementDraft(draft)}
+          appDownloadsConfig={appDownloads}
+          onOpenDownloadModal={() => setAppDownloadModalOpen(true)}
+          onDownloadsSaved={(cfg) => setAppDownloads(cfg)}
           openAdminTrigger={openAdminTrigger}
           onSpectateRoom={(code, passcode) => {
             stopAllMedia();
@@ -1765,6 +1940,12 @@ export default function App() {
             setJoined(true);
           }}
         />
+        <AppDownloadModal
+          open={appDownloadModalOpen}
+          onClose={() => setAppDownloadModalOpen(false)}
+          config={appDownloads}
+          lang={lang}
+        />
       </div>
     );
   }
@@ -1775,6 +1956,7 @@ export default function App() {
         config={previewAnnouncementDraft ?? siteAnnouncement}
         isPreview={Boolean(previewAnnouncementDraft)}
         onClosePreview={() => setPreviewAnnouncementDraft(null)}
+        isAdminUser={user?.email === 'ahmadghazi413@gmail.com'}
         lang={lang}
       />
       <DomainTransitionOverlay
@@ -1793,8 +1975,10 @@ export default function App() {
       roomPassword={roomPassword}
       roomHasPassword={room.roomHasPassword}
       localPeerId={peerId}
-      localName={name.trim() || (lang === 'en' ? 'Participant' : 'Peserta')}
+      localName={name.trim()}
       lang={lang}
+      audioPlaybackBlocked={room.audioPlaybackBlocked}
+      onUnlockAudio={room.unlockAudio}
       localStream={localStream}
       localScreenStream={localScreenStream}
       mediaRevision={mediaRevision}
@@ -1855,7 +2039,11 @@ export default function App() {
       onAddNote={handleAddNote}
       onDeleteNote={handleDeleteNote}
       onSignIn={handleSignIn}
-      onLeaveRoom={handleLeaveRoom}
+      onLeaveRoom={() => handleLeaveRoom(false)}
+      isHostOrCreator={isHostOrCreator}
+      onEndMeetingAll={handleEndMeetingAll}
+      appDownloadsConfig={appDownloads}
+      onOpenDownloadModal={() => setAppDownloadModalOpen(true)}
       bgMode={bgMode}
       blurAmount={blurAmount}
       bgImageUrl={bgImageUrl}
@@ -1880,6 +2068,12 @@ export default function App() {
       onSelectMic={handleSelectMic}
       onSelectSpeaker={setSelectedSpeakerId}
       onRefreshDevices={refreshDevices}
+    />
+    <AppDownloadModal
+      open={appDownloadModalOpen}
+      onClose={() => setAppDownloadModalOpen(false)}
+      config={appDownloads}
+      lang={lang}
     />
     </div>
   );

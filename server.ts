@@ -1,7 +1,9 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import dgram from 'dgram';
 import express from 'express';
 import http from 'http';
+import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -55,6 +57,141 @@ function saveStoredTurnConfig(cfg: ServerTurnConfig | null): void {
 }
 
 let activeTurnConfig: ServerTurnConfig | null = loadStoredTurnConfig();
+let turnConfigExplicitlySet = false;
+let lastTurnFirestoreCheckAt = 0;
+let turnFirestoreFetchPromise: Promise<ServerTurnConfig | null> | null = null;
+
+const MEDIA_HEALTH_INTERVAL_MS = 2 * 60 * 60 * 1000; // Auto-refresh SFU & TURN health every 2 hours
+
+interface MediaHealthState {
+  lastCheckedAt: number;
+  nextCheckAt: number;
+  intervalMs: number;
+  sfu: {
+    configured: boolean;
+    enabled: boolean;
+    source: 'env' | 'admin' | 'none';
+    url: string;
+    healthy: boolean;
+    statusCode: number;
+    error: string;
+  };
+  turn: {
+    configured: boolean;
+    url: string;
+    healthy: boolean;
+    udpOk: boolean;
+    tcpOk: boolean;
+    error: string;
+  };
+  hasIssue: boolean;
+}
+
+let mediaHealthState: MediaHealthState = {
+  lastCheckedAt: 0,
+  nextCheckAt: 0,
+  intervalMs: MEDIA_HEALTH_INTERVAL_MS,
+  sfu: {
+    configured: false,
+    enabled: false,
+    source: 'none',
+    url: '',
+    healthy: true,
+    statusCode: 0,
+    error: '',
+  },
+  turn: {
+    configured: false,
+    url: '',
+    healthy: true,
+    udpOk: false,
+    tcpOk: false,
+    error: '',
+  },
+  hasIssue: false,
+};
+let mediaHealthInFlight: Promise<MediaHealthState> | null = null;
+
+function parseTurnHostPort(rawUrl: string): { host: string; port: number } | null {
+  const first = rawUrl.split(',')[0]?.trim() || '';
+  if (!first) return null;
+  const normalized = first
+    .replace(/^(turns?|stun):/i, '')
+    .split('?')[0]
+    .trim();
+  if (!normalized) return null;
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon > 0 && lastColon < normalized.length - 1 && !normalized.endsWith(']')) {
+    const host = normalized.slice(0, lastColon).replace(/^\[|\]$/g, '').trim();
+    const port = Number(normalized.slice(lastColon + 1));
+    if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+      return { host, port };
+    }
+  }
+  const defaultPort = /^turns:/i.test(first) ? 5349 : 3478;
+  return { host: normalized.replace(/^\[|\]$/g, ''), port: defaultPort };
+}
+
+function probeTurnTcp(host: string, port: number, timeoutMs = 3500): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = net.connect({ host, port });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+    socket.once('timeout', () => finish(false));
+  });
+}
+
+function probeTurnUdp(host: string, port: number, timeoutMs = 3500): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const socket = dgram.createSocket('udp4');
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once('error', () => finish(false));
+    socket.once('message', (msg) => {
+      // Valid STUN/TURN Allocate response (0x0103 success or 0x0113 401 auth challenge)
+      if (msg.length >= 20 && msg.readUInt32BE(4) === 0x2112a442) {
+        const msgType = msg.readUInt16BE(0);
+        finish(msgType === 0x0103 || msgType === 0x0113);
+        return;
+      }
+      finish(false);
+    });
+
+    // RFC 5766 Allocate Request (unauthenticated probe expecting 401 challenge)
+    const reqAttr = Buffer.alloc(8);
+    reqAttr.writeUInt16BE(0x0019, 0); // REQUESTED-TRANSPORT
+    reqAttr.writeUInt16BE(4, 2);
+    reqAttr[4] = 17; // UDP
+    const header = Buffer.alloc(20);
+    header.writeUInt16BE(0x0003, 0); // Allocate Request
+    header.writeUInt16BE(reqAttr.length, 2);
+    header.writeUInt32BE(0x2112a442, 4);
+    crypto.randomBytes(12).copy(header, 8);
+    const packet = Buffer.concat([header, reqAttr]);
+    socket.send(packet, port, host, (err) => {
+      if (err) finish(false);
+    });
+  });
+}
 
 export interface ServerSfuConfig {
   enabled: boolean;
@@ -68,27 +205,218 @@ export interface PublicSfuStatus {
   configured: boolean;
   url: string;
   source: 'env' | 'admin' | 'none';
+  authValid?: boolean;
+  authError?: string;
+}
+
+interface LiveKitValidationCacheEntry {
+  key: string;
+  reachable: boolean;
+  tokenAccepted: boolean;
+  authRejected: boolean;
+  statusCode: number;
+  errorDetail: string;
+  checkedAt: number;
+  ttlMs: number;
+}
+
+let livekitValidationCache: LiveKitValidationCacheEntry | null = null;
+
+function buildLiveKitValidationCacheKey(url: string, apiKey: string, apiSecret: string): string {
+  return `${url}|${apiKey}|${crypto.createHash('sha256').update(apiSecret).digest('hex').slice(0, 16)}`;
+}
+
+async function validateLiveKitServerAuth(
+  url: string,
+  apiKey: string,
+  apiSecret: string,
+  forceRefresh = false,
+): Promise<LiveKitValidationCacheEntry> {
+  const key = buildLiveKitValidationCacheKey(url, apiKey, apiSecret);
+  if (
+    !forceRefresh &&
+    livekitValidationCache &&
+    livekitValidationCache.key === key &&
+    Date.now() - livekitValidationCache.checkedAt < livekitValidationCache.ttlMs
+  ) {
+    return livekitValidationCache;
+  }
+
+  let reachable = false;
+  let tokenAccepted = false;
+  let authRejected = false;
+  let statusCode = 0;
+  let errorDetail = '';
+
+  try {
+    const at = new AccessToken(apiKey, apiSecret, {
+      identity: 'server-validate-check',
+      name: 'Server Check',
+      ttl: '2m',
+    });
+    at.addGrant({
+      roomJoin: true,
+      room: 'healthcheck-validate',
+      canPublish: false,
+      canSubscribe: false,
+    });
+    const jwt = await at.toJwt();
+    const parsed = new URL(url);
+    const httpBase = `${parsed.protocol === 'wss:' ? 'https:' : 'http:'}//${parsed.host}`;
+    const validateUrl = `${httpBase}/rtc/validate?access_token=${encodeURIComponent(jwt)}&auto_subscribe=0&sdk=js&version=2.26.3`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    const resp = await fetch(validateUrl, { method: 'GET', signal: controller.signal });
+    clearTimeout(timer);
+
+    statusCode = resp.status;
+    const bodyText = (await resp.text().catch(() => '')).trim().slice(0, 200);
+    reachable = statusCode > 0 && statusCode < 500;
+
+    if (resp.ok) {
+      tokenAccepted = true;
+    } else if (statusCode === 401 || statusCode === 403) {
+      authRejected = true;
+      errorDetail = bodyText || `HTTP ${statusCode}`;
+    } else {
+      errorDetail = bodyText || `HTTP ${statusCode}`;
+    }
+  } catch (err) {
+    errorDetail = err instanceof Error ? err.message : 'Network error';
+  }
+
+  const entry: LiveKitValidationCacheEntry = {
+    key,
+    reachable,
+    tokenAccepted,
+    authRejected,
+    statusCode,
+    errorDetail,
+    checkedAt: Date.now(),
+    ttlMs: tokenAccepted ? 5 * 60_000 : authRejected ? 60_000 : 15_000,
+  };
+  if (!forceRefresh || key === buildLiveKitValidationCacheKey(url, apiKey, apiSecret)) {
+    livekitValidationCache = entry;
+  }
+  return entry;
+}
+
+function getCachedLiveKitAuth(effective: ReturnType<typeof getEffectiveLiveKitConfig>): LiveKitValidationCacheEntry | null {
+  if (!effective.enabled || !effective.configured) return null;
+  const key = buildLiveKitValidationCacheKey(effective.url, effective.apiKey, effective.apiSecret);
+  if (
+    livekitValidationCache &&
+    livekitValidationCache.key === key &&
+    Date.now() - livekitValidationCache.checkedAt < livekitValidationCache.ttlMs
+  ) {
+    return livekitValidationCache;
+  }
+  return null;
 }
 
 const ADMIN_EMAIL = 'ahmadghazi413@gmail.com';
 const SFU_CONFIG_FILE = path.join(process.cwd(), 'sfu-config.json');
 
-function loadFirebaseWebApiKey(): string {
+function loadFirebaseClientConfig(): {
+  apiKey: string;
+  authDomain: string;
+  oAuthClientId: string;
+  projectId: string;
+  firestoreDatabaseId: string;
+} {
   try {
     const cfgPath = path.join(__dirname, 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { apiKey?: unknown };
-      if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
-        return parsed.apiKey.trim();
-      }
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as {
+        apiKey?: unknown;
+        authDomain?: unknown;
+        oAuthClientId?: unknown;
+        projectId?: unknown;
+        firestoreDatabaseId?: unknown;
+      };
+      return {
+        apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '',
+        authDomain:
+          typeof parsed.authDomain === 'string' && parsed.authDomain.trim()
+            ? parsed.authDomain.trim()
+            : 'ziiyou-app.firebaseapp.com',
+        oAuthClientId: typeof parsed.oAuthClientId === 'string' ? parsed.oAuthClientId.trim() : '',
+        projectId: typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '',
+        firestoreDatabaseId:
+          typeof parsed.firestoreDatabaseId === 'string' && parsed.firestoreDatabaseId.trim()
+            ? parsed.firestoreDatabaseId.trim()
+            : '(default)',
+      };
     }
   } catch {
     // ignore
   }
-  return '';
+  return {
+    apiKey: '',
+    authDomain: 'ziiyou-app.firebaseapp.com',
+    oAuthClientId: '',
+    projectId: '',
+    firestoreDatabaseId: '(default)',
+  };
 }
 
-const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
+const FIREBASE_CLIENT_CONFIG = loadFirebaseClientConfig();
+const FIREBASE_WEB_API_KEY = FIREBASE_CLIENT_CONFIG.apiKey;
+const FIREBASE_AUTH_DOMAIN = FIREBASE_CLIENT_CONFIG.authDomain;
+
+async function syncTurnConfigFromFirestore(force = false): Promise<ServerTurnConfig | null> {
+  if (turnConfigExplicitlySet && !force) return activeTurnConfig;
+  if (!FIREBASE_CLIENT_CONFIG.projectId) return activeTurnConfig;
+  const cooldownMs = activeTurnConfig ? 5 * 60_000 : 15_000;
+  if (!force && Date.now() - lastTurnFirestoreCheckAt < cooldownMs) {
+    return activeTurnConfig;
+  }
+  if (turnFirestoreFetchPromise) return turnFirestoreFetchPromise;
+
+  lastTurnFirestoreCheckAt = Date.now();
+  turnFirestoreFetchPromise = (async () => {
+    try {
+      const dbId = encodeURIComponent(FIREBASE_CLIENT_CONFIG.firestoreDatabaseId || '(default)');
+      const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(FIREBASE_CLIENT_CONFIG.projectId)}/databases/${dbId}/documents/turnSettings/default`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      const resp = await fetch(docUrl, { method: 'GET', signal: controller.signal });
+      clearTimeout(timer);
+      if (!resp.ok) return activeTurnConfig;
+      const json = (await resp.json().catch(() => null)) as {
+        fields?: {
+          url?: { stringValue?: string };
+          username?: { stringValue?: string };
+          credential?: { stringValue?: string };
+        };
+      } | null;
+      const url = typeof json?.fields?.url?.stringValue === 'string' ? json.fields.url.stringValue.trim().slice(0, 500) : '';
+      if (!url) return activeTurnConfig;
+      const loaded: ServerTurnConfig = {
+        url,
+        username: typeof json?.fields?.username?.stringValue === 'string' ? json.fields.username.stringValue.trim().slice(0, 160) : '',
+        credential: typeof json?.fields?.credential?.stringValue === 'string' ? json.fields.credential.stringValue.trim().slice(0, 160) : '',
+      };
+      const changed =
+        !activeTurnConfig ||
+        activeTurnConfig.url !== loaded.url ||
+        activeTurnConfig.username !== loaded.username ||
+        activeTurnConfig.credential !== loaded.credential;
+      if (!turnConfigExplicitlySet && changed) {
+        activeTurnConfig = loaded;
+        saveStoredTurnConfig(loaded);
+      }
+      return activeTurnConfig;
+    } catch {
+      return activeTurnConfig;
+    } finally {
+      turnFirestoreFetchPromise = null;
+    }
+  })();
+
+  return turnFirestoreFetchPromise;
+}
 
 function isValidLiveKitUrl(raw: string): boolean {
   if (!raw) return false;
@@ -193,11 +521,19 @@ function getEffectiveLiveKitConfig(): {
 
 function getPublicSfuStatus(): PublicSfuStatus {
   const effective = getEffectiveLiveKitConfig();
+  const cachedAuth = getCachedLiveKitAuth(effective);
+  const authRejected = Boolean(cachedAuth?.authRejected);
   return {
-    enabled: effective.enabled && effective.configured,
+    enabled: effective.enabled && effective.configured && !authRejected,
     configured: effective.configured,
     url: effective.enabled && effective.configured ? effective.url : '',
     source: effective.source,
+    ...(cachedAuth
+      ? {
+          authValid: !cachedAuth.authRejected && (cachedAuth.tokenAccepted || !cachedAuth.reachable),
+          ...(cachedAuth.authRejected ? { authError: cachedAuth.errorDetail } : {}),
+        }
+      : {}),
   };
 }
 
@@ -237,6 +573,145 @@ async function verifyAdminBearerToken(
   } catch {
     return { ok: false, status: 502, error: 'Gagal memverifikasi sesi Admin dengan Firebase Auth.' };
   }
+}
+
+type InstallerPlatform = 'windows' | 'android';
+
+interface StoredInstallerMeta {
+  platform: InstallerPlatform;
+  fileName: string;
+  sizeBytes: number;
+  sizeLabel: string;
+  version: string;
+  uploadedAt: number;
+}
+
+const INSTALLERS_DIR = path.join(process.cwd(), 'uploads', 'installers');
+const PERMANENT_INSTALLERS_DIR = path.join(process.cwd(), 'public', 'downloads');
+const INSTALLERS_META_FILE = path.join(INSTALLERS_DIR, 'meta.json');
+const MAX_INSTALLER_BYTES = 250 * 1024 * 1024; // 250 MB
+
+function formatFileSizeServer(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getInstallerDiskPath(platform: InstallerPlatform): string {
+  return path.join(INSTALLERS_DIR, platform === 'windows' ? 'windows.exe' : 'android.apk');
+}
+
+function resolveExistingInstallerPath(platform: InstallerPlatform): {
+  filePath: string;
+  permanent: boolean;
+  fileName: string;
+  sizeBytes: number;
+} | null {
+  const requiredExt = platform === 'windows' ? '.exe' : '.apk';
+  // 1. Check permanent repo directory (survives every republish)
+  try {
+    if (fs.existsSync(PERMANENT_INSTALLERS_DIR)) {
+      const files = fs.readdirSync(PERMANENT_INSTALLERS_DIR);
+      const match = files.find((f) => f.toLowerCase().endsWith(requiredExt));
+      if (match) {
+        const full = path.join(PERMANENT_INSTALLERS_DIR, match);
+        const stat = fs.statSync(full);
+        if (stat.isFile() && stat.size > 0) {
+          return { filePath: full, permanent: true, fileName: match, sizeBytes: stat.size };
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  // 2. Check uploaded server directory
+  const uploaded = getInstallerDiskPath(platform);
+  try {
+    if (fs.existsSync(uploaded)) {
+      const stat = fs.statSync(uploaded);
+      if (stat.isFile() && stat.size > 0) {
+        return {
+          filePath: uploaded,
+          permanent: false,
+          fileName: platform === 'windows' ? 'ZiiYou-Setup.exe' : 'ZiiYou-App.apk',
+          sizeBytes: stat.size,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function ensureInstallersDir(): void {
+  if (!fs.existsSync(INSTALLERS_DIR)) {
+    fs.mkdirSync(INSTALLERS_DIR, { recursive: true });
+  }
+}
+
+function sanitizeInstallerFilename(raw: string, platform: InstallerPlatform): string {
+  const requiredExt = platform === 'windows' ? '.exe' : '.apk';
+  const base = path.basename(raw || '').replace(/[^a-zA-Z0-9._\- ]+/g, '_').trim();
+  const clean = base.replace(/\s+/g, '-').slice(0, 100);
+  if (!clean || !clean.toLowerCase().endsWith(requiredExt)) {
+    return platform === 'windows' ? 'ZiiYou-Setup.exe' : 'ZiiYou-App.apk';
+  }
+  return clean;
+}
+
+function loadInstallersMeta(): Partial<Record<InstallerPlatform, StoredInstallerMeta>> {
+  try {
+    if (!fs.existsSync(INSTALLERS_META_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(INSTALLERS_META_FILE, 'utf-8')) as Partial<
+      Record<InstallerPlatform, StoredInstallerMeta>
+    >;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveInstallersMeta(meta: Partial<Record<InstallerPlatform, StoredInstallerMeta>>): void {
+  ensureInstallersDir();
+  fs.writeFileSync(INSTALLERS_META_FILE, JSON.stringify(meta, null, 2), 'utf-8');
+}
+
+function getPublicInstallersStatus() {
+  const meta = loadInstallersMeta();
+  const buildEntry = (platform: InstallerPlatform) => {
+    const resolved = resolveExistingInstallerPath(platform);
+    const entry = meta[platform];
+    if (!resolved) {
+      return {
+        exists: false,
+        permanent: false,
+        fileName: '',
+        sizeBytes: 0,
+        sizeLabel: '',
+        version: entry?.version || 'v1.0.0',
+        uploadedAt: 0,
+        downloadPath: '',
+      };
+    }
+    const sizeBytes = resolved.permanent ? resolved.sizeBytes : (entry?.sizeBytes || resolved.sizeBytes);
+    const fileName = resolved.permanent ? resolved.fileName : (entry?.fileName || resolved.fileName);
+    return {
+      exists: true,
+      permanent: resolved.permanent,
+      fileName,
+      sizeBytes,
+      sizeLabel: formatFileSizeServer(sizeBytes),
+      version: entry?.version || 'v1.0.0',
+      uploadedAt: entry?.uploadedAt || Date.now(),
+      downloadPath: `/api/installers/${platform}/download`,
+    };
+  };
+  return {
+    windows: buildEntry('windows'),
+    android: buildEntry('android'),
+  };
 }
 
 // Dedicated Gemini TTS client using v1beta (required for speechMetadata & speechConfig)
@@ -367,6 +842,8 @@ function clampViewport(raw: unknown): PresentationViewport {
 interface RoomState {
   id: string;
   passwordHash: string | null;
+  hostPeerId: string | null;
+  creatorUid: string | null;
   participants: Map<string, ParticipantConnection>;
   watchingMap: Map<string, Set<string>>;
   screenRelay: RelayedScreenFrame | null;
@@ -411,6 +888,8 @@ function getOrCreateRoom(roomId: string): RoomState {
     room = {
       id: roomId,
       passwordHash: null,
+      hostPeerId: null,
+      creatorUid: null,
       participants: new Map(),
       watchingMap: new Map(),
       screenRelay: null,
@@ -521,6 +1000,124 @@ async function startServer(): Promise<void> {
   app.use((_req, res, next) => {
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=(self)');
     next();
+  });
+
+  // Same-origin Firebase Auth reverse proxy (fixes signInWithRedirect storage partitioning in WebView2 & browsers)
+  app.use(['/__/auth', '/__/firebase'], async (req, res) => {
+    const upstreamUrl = `https://${FIREBASE_AUTH_DOMAIN}${req.originalUrl}`;
+    try {
+      const method = (req.method || 'GET').toUpperCase();
+      let requestBody: Buffer | undefined;
+      if (method !== 'GET' && method !== 'HEAD') {
+        requestBody = await new Promise<Buffer>((resolve, reject) => {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          const limit = 2 * 1024 * 1024;
+          req.on('data', (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > limit) {
+              reject(new Error('Payload too large'));
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
+          });
+          req.on('end', () => resolve(Buffer.concat(chunks)));
+          req.on('error', reject);
+        });
+      }
+
+      const forwardHeaders = new Headers();
+      const allowedForwardHeaders = [
+        'accept',
+        'accept-language',
+        'content-type',
+        'cookie',
+        'user-agent',
+        'cache-control',
+        'pragma',
+      ];
+      for (const headerName of allowedForwardHeaders) {
+        const val = req.headers[headerName];
+        if (typeof val === 'string' && val) {
+          forwardHeaders.set(headerName, val);
+        } else if (Array.isArray(val) && val.length > 0) {
+          forwardHeaders.set(headerName, val.join(', '));
+        }
+      }
+      forwardHeaders.set('host', FIREBASE_AUTH_DOMAIN);
+      forwardHeaders.set('accept-encoding', 'identity');
+
+      const upstreamResp = await fetch(upstreamUrl, {
+        method,
+        headers: forwardHeaders,
+        body: requestBody && requestBody.length > 0 ? new Uint8Array(requestBody) : undefined,
+        redirect: 'manual',
+      });
+
+      const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+        .split(',')[0]
+        .trim();
+      const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim();
+      const currentOrigin = reqHost ? `${protoHeader || 'https'}://${reqHost}` : '';
+
+      const skipHeaders = new Set([
+        'content-encoding',
+        'content-length',
+        'transfer-encoding',
+        'connection',
+        'keep-alive',
+        'set-cookie',
+        'strict-transport-security',
+      ]);
+
+      upstreamResp.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (skipHeaders.has(lower)) return;
+        if (lower === 'location' && currentOrigin) {
+          const rewritten = value.replace(
+            new RegExp(`^https://${FIREBASE_AUTH_DOMAIN.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(/__/)`, 'i'),
+            `${currentOrigin}$1`,
+          );
+          res.setHeader(key, rewritten);
+          return;
+        }
+        res.setHeader(key, value);
+      });
+
+      const setCookies =
+        typeof (upstreamResp.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (upstreamResp.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      if (setCookies.length > 0) {
+        const isHttps = protoHeader === 'https';
+        for (const cookieStr of setCookies) {
+          let rewritten = cookieStr.replace(/;\s*Domain=[^;]+/gi, '');
+          if (!isHttps) {
+            rewritten = rewritten.replace(/;\s*Secure/gi, '');
+          }
+          res.append('set-cookie', rewritten);
+        }
+      }
+
+      const buf = Buffer.from(await upstreamResp.arrayBuffer());
+      res.status(upstreamResp.status).send(buf);
+    } catch (err) {
+      console.error('[Auth Proxy Error]', req.originalUrl, err);
+      if (!res.headersSent) {
+        res.status(502).send('Auth proxy unavailable');
+      }
+    }
+  });
+
+  app.get('/api/auth/proxy-status', (_req, res) => {
+    res.json({
+      proxyEnabled: true,
+      defaultAuthDomain: FIREBASE_AUTH_DOMAIN,
+      oAuthClientId: FIREBASE_CLIENT_CONFIG.oAuthClientId,
+    });
   });
 
   app.post('/api/rooms/:roomId/document', express.json({ limit: '50mb' }), (req, res) => {
@@ -644,6 +1241,202 @@ async function startServer(): Promise<void> {
     res.send(page.buffer);
   });
 
+  // Installer upload route (raw binary stream, Admin-only, strictly .exe for windows & .apk for android)
+  app.post('/api/admin/installers/:platform', async (req, res) => {
+    const rawPlatform = String(req.params.platform || '').toLowerCase();
+    if (rawPlatform !== 'windows' && rawPlatform !== 'android') {
+      res.status(400).json({ error: 'Platform tidak valid. Gunakan windows atau android.' });
+      return;
+    }
+    const platform: InstallerPlatform = rawPlatform;
+
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ error: authCheck.error });
+      return;
+    }
+
+    const rawFileName = decodeURIComponent(String(req.header('x-file-name') || ''));
+    const requiredExt = platform === 'windows' ? '.exe' : '.apk';
+    if (!rawFileName.toLowerCase().endsWith(requiredExt)) {
+      res.status(400).json({
+        error:
+          platform === 'windows'
+            ? 'File Windows harus berekstensi .exe.'
+            : 'File Android harus berekstensi .apk.',
+      });
+      return;
+    }
+
+    const declaredLength = Number(req.header('content-length') || '0');
+    if (declaredLength > MAX_INSTALLER_BYTES) {
+      res.status(413).json({ error: 'Ukuran file maksimal 250 MB.' });
+      return;
+    }
+
+    const safeName = sanitizeInstallerFilename(rawFileName, platform);
+    const version = String(req.header('x-app-version') || 'v1.0.0').trim().slice(0, 40) || 'v1.0.0';
+
+    ensureInstallersDir();
+    const tmpPath = path.join(INSTALLERS_DIR, `${platform}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+    const finalPath = getInstallerDiskPath(platform);
+
+    let totalBytes = 0;
+    let firstBytes = Buffer.alloc(0);
+    let aborted = false;
+    const writeStream = fs.createWriteStream(tmpPath);
+
+    const cleanupTmp = () => {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_INSTALLER_BYTES) {
+        aborted = true;
+        writeStream.destroy();
+        cleanupTmp();
+        if (!res.headersSent) {
+          res.status(413).json({ error: 'Ukuran file melebihi batas maksimal 250 MB.' });
+        }
+        req.destroy();
+        return;
+      }
+      if (firstBytes.length < 4) {
+        const needed = 4 - firstBytes.length;
+        firstBytes = Buffer.concat([firstBytes, chunk.subarray(0, needed)]);
+      }
+    });
+
+    req.on('error', () => {
+      aborted = true;
+      writeStream.destroy();
+      cleanupTmp();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Upload terputus.' });
+      }
+    });
+
+    writeStream.on('error', () => {
+      aborted = true;
+      cleanupTmp();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Gagal menyimpan file di server.' });
+      }
+    });
+
+    writeStream.on('finish', () => {
+      if (aborted) return;
+      if (totalBytes < 64) {
+        cleanupTmp();
+        res.status(400).json({ error: 'File kosong atau rusak.' });
+        return;
+      }
+      // Verify file signature: PE 'MZ' for .exe, ZIP 'PK' for .apk
+      const isValidSignature =
+        platform === 'windows'
+          ? firstBytes[0] === 0x4d && firstBytes[1] === 0x5a
+          : firstBytes[0] === 0x50 && firstBytes[1] === 0x4b;
+      if (!isValidSignature) {
+        cleanupTmp();
+        res.status(400).json({
+          error:
+            platform === 'windows'
+              ? 'File bukan installer Windows (.exe) yang valid.'
+              : 'File bukan paket Android (.apk) yang valid.',
+        });
+        return;
+      }
+
+      try {
+        fs.renameSync(tmpPath, finalPath);
+        const meta = loadInstallersMeta();
+        meta[platform] = {
+          platform,
+          fileName: safeName,
+          sizeBytes: totalBytes,
+          sizeLabel: formatFileSizeServer(totalBytes),
+          version,
+          uploadedAt: Date.now(),
+        };
+        saveInstallersMeta(meta);
+        res.json({ ok: true, status: getPublicInstallersStatus(), file: meta[platform] });
+      } catch {
+        cleanupTmp();
+        res.status(500).json({ error: 'Gagal menyelesaikan penyimpanan file.' });
+      }
+    });
+
+    req.pipe(writeStream);
+  });
+
+  app.delete('/api/admin/installers/:platform', async (req, res) => {
+    const rawPlatform = String(req.params.platform || '').toLowerCase();
+    if (rawPlatform !== 'windows' && rawPlatform !== 'android') {
+      res.status(400).json({ error: 'Platform tidak valid.' });
+      return;
+    }
+    const platform: InstallerPlatform = rawPlatform;
+
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ error: authCheck.error });
+      return;
+    }
+
+    try {
+      const filePath = getInstallerDiskPath(platform);
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      const meta = loadInstallersMeta();
+      delete meta[platform];
+      saveInstallersMeta(meta);
+      res.json({ ok: true, status: getPublicInstallersStatus() });
+    } catch {
+      res.status(500).json({ error: 'Gagal menghapus file.' });
+    }
+  });
+
+  app.get('/api/installers/status', (_req, res) => {
+    res.json({ ok: true, ...getPublicInstallersStatus() });
+  });
+
+  app.get('/api/installers/:platform/download', (req, res) => {
+    const rawPlatform = String(req.params.platform || '').toLowerCase();
+    if (rawPlatform !== 'windows' && rawPlatform !== 'android') {
+      res.status(404).json({ error: 'File tidak ditemukan.' });
+      return;
+    }
+    const platform: InstallerPlatform = rawPlatform;
+    const resolved = resolveExistingInstallerPath(platform);
+    if (!resolved) {
+      res.status(404).json({
+        error:
+          platform === 'windows'
+            ? 'File installer Windows (.exe) belum diunggah oleh admin.'
+            : 'File aplikasi Android (.apk) belum diunggah oleh admin.',
+      });
+      return;
+    }
+    const meta = loadInstallersMeta();
+    const fileName = sanitizeInstallerFilename(
+      resolved.permanent ? resolved.fileName : (meta[platform]?.fileName || resolved.fileName),
+      platform,
+    );
+    const mimeType =
+      platform === 'windows'
+        ? 'application/vnd.microsoft.portable-executable'
+        : 'application/vnd.android.package-archive';
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(resolved.filePath);
+  });
+
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -693,7 +1486,10 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/turn-config', (_req, res) => {
+  app.get('/api/turn-config', async (_req, res) => {
+    if (!activeTurnConfig && !turnConfigExplicitlySet) {
+      await syncTurnConfigFromFirestore().catch(() => null);
+    }
     res.json({ ok: true, turnConfig: activeTurnConfig });
   });
 
@@ -701,6 +1497,7 @@ async function startServer(): Promise<void> {
     try {
       const body = req.body as { url?: string; username?: string; credential?: string } | undefined;
       const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+      turnConfigExplicitlySet = true;
       if (rawUrl) {
         activeTurnConfig = {
           url: rawUrl,
@@ -727,7 +1524,130 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/livekit/status', (_req, res) => {
+  const runMediaHealthCheck = async (force = false): Promise<MediaHealthState> => {
+    if (mediaHealthInFlight && !force) return mediaHealthInFlight;
+    const task = (async (): Promise<MediaHealthState> => {
+      await syncTurnConfigFromFirestore(force).catch(() => null);
+      const effective = getEffectiveLiveKitConfig();
+      let sfuHealthy = true;
+      let sfuStatusCode = 0;
+      let sfuError = '';
+
+      if (effective.enabled && effective.configured) {
+        const check = await validateLiveKitServerAuth(
+          effective.url,
+          effective.apiKey,
+          effective.apiSecret,
+          force,
+        ).catch((err: unknown) => ({
+          reachable: false,
+          tokenAccepted: false,
+          authRejected: false,
+          statusCode: 0,
+          errorDetail: err instanceof Error ? err.message : 'Gagal menghubungi LiveKit',
+        }));
+        sfuStatusCode = check.statusCode;
+        if (check.authRejected) {
+          sfuHealthy = false;
+          sfuError = `Kredensial ditolak (${check.statusCode || 401} ${check.errorDetail || 'invalid token'})`;
+        } else if (!check.tokenAccepted) {
+          sfuHealthy = false;
+          sfuError = check.errorDetail || 'Server LiveKit tidak merespons';
+        }
+      } else if (!effective.configured && !effective.enabled) {
+        sfuHealthy = true;
+      }
+
+      const turnCfg = activeTurnConfig;
+      let turnHealthy = false;
+      let udpOk = false;
+      let tcpOk = false;
+      let turnError = '';
+
+      if (!turnCfg || !turnCfg.url) {
+        turnHealthy = false;
+        turnError = 'Server TURN belum dikonfigurasi.';
+      } else {
+        const parsed = parseTurnHostPort(turnCfg.url);
+        if (!parsed) {
+          turnHealthy = false;
+          turnError = `Format alamat TURN tidak valid: ${turnCfg.url}`;
+        } else {
+          [udpOk, tcpOk] = await Promise.all([
+            probeTurnUdp(parsed.host, parsed.port),
+            probeTurnTcp(parsed.host, parsed.port),
+          ]);
+          turnHealthy = udpOk || tcpOk;
+          if (!turnHealthy) {
+            turnError = `Server TURN ${parsed.host}:${parsed.port} tidak merespons (UDP & TCP gagal).`;
+          }
+        }
+      }
+
+      const now = Date.now();
+      const sfuHasIssue = effective.enabled && effective.configured && !sfuHealthy;
+      const turnHasIssue = !turnHealthy;
+      const next: MediaHealthState = {
+        lastCheckedAt: now,
+        nextCheckAt: now + MEDIA_HEALTH_INTERVAL_MS,
+        intervalMs: MEDIA_HEALTH_INTERVAL_MS,
+        sfu: {
+          configured: effective.configured,
+          enabled: effective.enabled,
+          source: effective.source,
+          url: effective.url,
+          healthy: sfuHealthy,
+          statusCode: sfuStatusCode,
+          error: sfuError,
+        },
+        turn: {
+          configured: Boolean(turnCfg?.url),
+          url: turnCfg?.url || '',
+          healthy: turnHealthy,
+          udpOk,
+          tcpOk,
+          error: turnError,
+        },
+        hasIssue: sfuHasIssue || turnHasIssue,
+      };
+      mediaHealthState = next;
+      return next;
+    })();
+
+    mediaHealthInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (mediaHealthInFlight === task) {
+        mediaHealthInFlight = null;
+      }
+    }
+  };
+
+  app.get('/api/server/media-health', async (_req, res) => {
+    if (mediaHealthState.lastCheckedAt === 0) {
+      await runMediaHealthCheck(false).catch(() => undefined);
+    }
+    res.json({ ok: true, health: mediaHealthState });
+  });
+
+  app.post('/api/admin/media-health/refresh', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+    const health = await runMediaHealthCheck(true);
+    res.json({ ok: true, health });
+  });
+
+  app.get('/api/livekit/status', async (_req, res) => {
+    const effective = getEffectiveLiveKitConfig();
+    if (effective.enabled && effective.configured) {
+      await validateLiveKitServerAuth(effective.url, effective.apiKey, effective.apiSecret).catch(
+        () => undefined,
+      );
+    }
     res.json({ ok: true, ...getPublicSfuStatus() });
   });
 
@@ -794,7 +1714,16 @@ async function startServer(): Promise<void> {
         saveStoredSfuConfig(adminSfuConfig);
       }
 
+      livekitValidationCache = null;
+      const effective = getEffectiveLiveKitConfig();
+      if (effective.enabled && effective.configured) {
+        await validateLiveKitServerAuth(effective.url, effective.apiKey, effective.apiSecret, true).catch(
+          () => undefined,
+        );
+      }
+
       const publicStatus = getPublicSfuStatus();
+      void runMediaHealthCheck(false).catch(() => undefined);
       for (const room of rooms.values()) {
         broadcastToRoom(room, {
           type: 'rtc:sfu-status',
@@ -837,36 +1766,16 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const at = new AccessToken(apiKey, apiSecret, {
-        identity: 'admin-healthcheck',
-        name: 'Admin Healthcheck',
-        ttl: '5m',
-      });
-      at.addGrant({
-        roomJoin: true,
-        room: 'healthcheck-room',
-        canPublish: false,
-        canSubscribe: false,
-      });
-      const jwt = await at.toJwt();
-
-      let reachable = false;
-      try {
-        const parsed = new URL(url);
-        const httpUrl = `${parsed.protocol === 'wss:' ? 'https:' : 'http:'}//${parsed.host}`;
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 4500);
-        const pingRes = await fetch(httpUrl, { method: 'GET', signal: controller.signal });
-        clearTimeout(timer);
-        reachable = pingRes.status > 0 && pingRes.status < 500;
-      } catch {
-        reachable = false;
-      }
+      const check = await validateLiveKitServerAuth(url, apiKey, apiSecret, true);
 
       res.json({
         ok: true,
-        tokenIssued: Boolean(jwt),
-        reachable,
+        tokenIssued: true,
+        reachable: check.reachable,
+        tokenAccepted: check.tokenAccepted,
+        authRejected: check.authRejected,
+        statusCode: check.statusCode,
+        errorDetail: check.errorDetail,
         url,
       });
     } catch (err) {
@@ -904,6 +1813,21 @@ async function startServer(): Promise<void> {
           ok: false,
           fallbackToMesh: true,
           error: 'LiveKit SFU belum diaktifkan.',
+        });
+        return;
+      }
+
+      const authCheck = await validateLiveKitServerAuth(
+        effective.url,
+        effective.apiKey,
+        effective.apiSecret,
+      );
+      if (authCheck.authRejected) {
+        res.status(503).json({
+          ok: false,
+          fallbackToMesh: true,
+          authRejected: true,
+          error: `Kredensial LiveKit SFU ditolak server (${authCheck.statusCode} ${authCheck.errorDetail}). Beralih ke P2P Mesh.`,
         });
         return;
       }
@@ -1089,6 +2013,8 @@ async function startServer(): Promise<void> {
     let currentRoomId: string | null = null;
     let currentPeerId: string | null = null;
 
+    let intentionalLeave = false;
+
     const cleanupPeer = () => {
       if (!currentRoomId || !currentPeerId) return;
       const room = rooms.get(currentRoomId);
@@ -1122,9 +2048,14 @@ async function startServer(): Promise<void> {
 
         // Clear shared relay screen, snapshot, or document if the presenter left
         let presentationEnded = existing.screenSharing;
-        if (room.screenRelay && room.screenRelay.senderId === currentPeerId) {
+        const wasRelayOwner = Boolean(room.screenRelay && room.screenRelay.senderId === currentPeerId);
+        if (wasRelayOwner) {
           room.screenRelay = null;
           presentationEnded = true;
+        }
+        // Always broadcast screen:relay-stop if the departing peer was sharing screen or owned the relay
+        // so all clients immediately drop any stuck screen share view
+        if (wasRelayOwner || existing.screenSharing) {
           broadcastToRoom(room, {
             type: 'screen:relay-stop',
             senderId: currentPeerId,
@@ -1139,47 +2070,75 @@ async function startServer(): Promise<void> {
           });
         }
         if (room.sharedDocument && room.sharedDocument.senderId === currentPeerId) {
-          // Give the presenter 30 seconds grace period to auto-reconnect (common on low-spec laptops
-          // when uploading large PPT files or experiencing brief network hiccups).
-          const capturedRoomId = currentRoomId;
-          const capturedSenderId = currentPeerId;
-          const capturedDocId = room.sharedDocument.id;
-          clearPendingDocTimer(room);
-          room.pendingDocClearSenderId = capturedSenderId;
-          room.pendingDocClearTimer = setTimeout(() => {
-            const targetRoom = rooms.get(capturedRoomId);
-            if (!targetRoom) return;
-            targetRoom.pendingDocClearTimer = null;
-            targetRoom.pendingDocClearSenderId = null;
-            if (targetRoom.participants.has(capturedSenderId)) return;
-            if (!targetRoom.sharedDocument || targetRoom.sharedDocument.id !== capturedDocId) return;
-
-            targetRoom.sharedDocument = null;
-            targetRoom.annotations = [];
-            broadcastToRoom(targetRoom, {
+          const isExplicitHostExit = intentionalLeave && room.hostPeerId === currentPeerId;
+          if (isExplicitHostExit) {
+            clearPendingDocTimer(room);
+            room.sharedDocument = null;
+            room.annotations = [];
+            presentationEnded = true;
+            broadcastToRoom(room, {
               type: 'document:updated',
               document: null,
             });
-            broadcastToRoom(targetRoom, {
+            broadcastToRoom(room, {
               type: 'annotation:cleared',
               scopeKey: null,
             });
-            if (
-              !targetRoom.screenRelay &&
-              !targetRoom.sharedSnapshot &&
-              !Array.from(targetRoom.participants.values()).some((p) => p.screenSharing)
-            ) {
-              targetRoom.presentationLayout = 'auto';
-              targetRoom.presentationViewport = { ...DEFAULT_VIEWPORT };
-              broadcastToRoom(targetRoom, { type: 'presentation:layout', layout: targetRoom.presentationLayout });
-              broadcastToRoom(targetRoom, { type: 'presentation:viewport', viewport: targetRoom.presentationViewport });
-            }
-            if (targetRoom.participants.size === 0) {
-              clearPendingEmptyTimer(targetRoom);
-              rooms.delete(capturedRoomId);
-            }
-          }, 30000);
+          } else {
+            // Give presenter 2 minutes (120s) grace period to auto-reconnect without losing shared document
+            const capturedRoomId = currentRoomId;
+            const capturedSenderId = currentPeerId;
+            const capturedDocId = room.sharedDocument.id;
+            clearPendingDocTimer(room);
+            room.pendingDocClearSenderId = capturedSenderId;
+            room.pendingDocClearTimer = setTimeout(() => {
+              const targetRoom = rooms.get(capturedRoomId);
+              if (!targetRoom) return;
+              targetRoom.pendingDocClearTimer = null;
+              targetRoom.pendingDocClearSenderId = null;
+              if (targetRoom.participants.has(capturedSenderId)) return;
+              if (!targetRoom.sharedDocument || targetRoom.sharedDocument.id !== capturedDocId) return;
+
+              targetRoom.sharedDocument = null;
+              targetRoom.annotations = [];
+              broadcastToRoom(targetRoom, {
+                type: 'document:updated',
+                document: null,
+              });
+              broadcastToRoom(targetRoom, {
+                type: 'annotation:cleared',
+                scopeKey: null,
+              });
+              if (
+                !targetRoom.screenRelay &&
+                !targetRoom.sharedSnapshot &&
+                !Array.from(targetRoom.participants.values()).some((p) => p.screenSharing)
+              ) {
+                targetRoom.presentationLayout = 'auto';
+                targetRoom.presentationViewport = { ...DEFAULT_VIEWPORT };
+                broadcastToRoom(targetRoom, { type: 'presentation:layout', layout: targetRoom.presentationLayout });
+                broadcastToRoom(targetRoom, { type: 'presentation:viewport', viewport: targetRoom.presentationViewport });
+              }
+              if (targetRoom.participants.size === 0) {
+                clearPendingEmptyTimer(targetRoom);
+                rooms.delete(capturedRoomId);
+              }
+            }, 120000);
+          }
         }
+
+        // Reassign host if current host left while other participants remain active
+        if (room.hostPeerId === currentPeerId) {
+          const nextHost = Array.from(room.participants.values()).sort((a, b) => a.joinedAt - b.joinedAt)[0];
+          room.hostPeerId = nextHost ? nextHost.id : null;
+          if (room.participants.size > 0) {
+            broadcastToRoom(room, {
+              type: 'room:host-changed',
+              hostPeerId: room.hostPeerId,
+            });
+          }
+        }
+
         if (
           presentationEnded &&
           !room.screenRelay &&
@@ -1194,7 +2153,12 @@ async function startServer(): Promise<void> {
         }
 
         if (room.participants.size === 0) {
-          if (room.sharedDocument && room.pendingDocClearTimer) {
+          if (intentionalLeave && !room.sharedDocument) {
+            clearPendingDocTimer(room);
+            clearPendingEmptyTimer(room);
+            rooms.delete(currentRoomId);
+          } else {
+            // Keep room state (chat, shared material, password) alive for 2 minutes on transient drops
             const capturedRoomId = currentRoomId;
             clearPendingEmptyTimer(room);
             room.pendingEmptyDeleteTimer = setTimeout(() => {
@@ -1203,11 +2167,7 @@ async function startServer(): Promise<void> {
                 clearPendingDocTimer(targetRoom);
                 rooms.delete(capturedRoomId);
               }
-            }, 32000);
-          } else {
-            clearPendingDocTimer(room);
-            clearPendingEmptyTimer(room);
-            rooms.delete(currentRoomId);
+            }, 120000);
           }
         }
       }
@@ -1242,6 +2202,7 @@ async function startServer(): Promise<void> {
 
       if (type === 'room:join') {
         cleanupPeer();
+        intentionalLeave = false;
         const roomId = sanitizeRoomId(msg.roomId);
         const peerId = typeof msg.peerId === 'string' && msg.peerId.trim() ? msg.peerId.trim().slice(0, 64) : '';
         const name = typeof msg.name === 'string' && msg.name.trim() ? msg.name.trim().slice(0, 40) : 'Peserta';
@@ -1251,8 +2212,14 @@ async function startServer(): Promise<void> {
 
         const room = getOrCreateRoom(roomId);
 
+        const isJoiningCreator = Boolean(msg.isCreator);
+        const incomingUserUid =
+          typeof msg.userUid === 'string' && msg.userUid.trim() ? msg.userUid.trim().slice(0, 128) : '';
+
         if (room.participants.size === 0) {
           room.passwordHash = incomingPasswordHash;
+          room.hostPeerId = peerId;
+          room.creatorUid = isJoiningCreator && incomingUserUid ? incomingUserUid : null;
         } else if (room.passwordHash !== null) {
           if (!incomingPasswordHash) {
             sendToSocket(ws, {
@@ -1322,6 +2289,12 @@ async function startServer(): Promise<void> {
         }
 
         room.participants.set(peerId, participant);
+        if (!room.hostPeerId || !room.participants.has(room.hostPeerId)) {
+          room.hostPeerId = peerId;
+        }
+        if (isJoiningCreator && incomingUserUid && !room.creatorUid) {
+          room.creatorUid = incomingUserUid;
+        }
         currentRoomId = roomId;
         currentPeerId = peerId;
 
@@ -1329,6 +2302,7 @@ async function startServer(): Promise<void> {
           type: 'room:state',
           roomId,
           hasPassword: Boolean(room.passwordHash),
+          hostPeerId: room.hostPeerId,
           participants: serializeParticipants(room),
           turnConfig: activeTurnConfig,
           sfuStatus: getPublicSfuStatus(),
@@ -1340,6 +2314,19 @@ async function startServer(): Promise<void> {
           annotations: room.annotations,
           messages: room.messages,
         });
+
+        if (!activeTurnConfig && !turnConfigExplicitlySet) {
+          void syncTurnConfigFromFirestore().then((loaded) => {
+            if (loaded) {
+              for (const r of rooms.values()) {
+                broadcastToRoom(r, {
+                  type: 'rtc:turn-config',
+                  turnConfig: loaded,
+                });
+              }
+            }
+          });
+        }
 
         broadcastToRoom(
           room,
@@ -1366,6 +2353,22 @@ async function startServer(): Promise<void> {
       if (!room) return;
       const sender = room.participants.get(currentPeerId);
       if (!sender) return;
+
+      if (type === 'room:leave') {
+        intentionalLeave = true;
+        cleanupPeer();
+        return;
+      }
+
+      if (type === 'ping') {
+        sender.isAlive = true;
+        sender.missedPings = 0;
+        sendToSocket(ws, {
+          type: 'pong',
+          ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
+        });
+        return;
+      }
 
       if (type === 'participant:update') {
         const wasScreenSharing = sender.screenSharing;
@@ -1468,6 +2471,59 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (type === 'room:end-all') {
+        const canEndAll = room.hostPeerId === sender.id;
+        if (!canEndAll) {
+          sendToSocket(ws, {
+            type: 'room:error',
+            code: 'NOT_HOST',
+            message: 'Hanya host atau pembuat ruangan yang dapat mengakhiri rapat untuk semua peserta.',
+          });
+          return;
+        }
+        room.screenRelay = null;
+        room.sharedSnapshot = null;
+        room.sharedDocument = null;
+        room.annotations = [];
+        clearPendingDocTimer(room);
+        clearPendingEmptyTimer(room);
+        broadcastToRoom(room, {
+          type: 'screen:relay-stop',
+          senderId: sender.id,
+        });
+        broadcastToRoom(room, {
+          type: 'snapshot:updated',
+          snapshot: null,
+        });
+        broadcastToRoom(room, {
+          type: 'document:updated',
+          document: null,
+        });
+        broadcastToRoom(room, {
+          type: 'room:ended',
+          byName: sender.name,
+        });
+        rooms.delete(currentRoomId);
+        return;
+      }
+
+      if (type === 'recording:notice') {
+        const event = msg.event === 'start' ? 'start' : msg.event === 'stop' ? 'stop' : null;
+        if (!event) return;
+        broadcastToRoom(
+          room,
+          {
+            type: 'recording:notice',
+            event,
+            senderId: sender.id,
+            senderName: sender.name,
+            timestamp: Date.now(),
+          },
+          sender.id,
+        );
+        return;
+      }
+
       if (type === 'screen:relay-frame') {
         const dataUrl = typeof msg.dataUrl === 'string' ? msg.dataUrl : '';
         if (
@@ -1480,6 +2536,22 @@ async function startServer(): Promise<void> {
         const height = Math.max(120, Math.min(2560, Math.round(Number(msg.height) || 720)));
         const fpsMode = msg.fpsMode === 'motion' ? 'motion' : 'static';
         const isNewRelaySession = !room.screenRelay || room.screenRelay.senderId !== sender.id;
+        if (!sender.screenSharing) {
+          sender.screenSharing = true;
+          broadcastToRoom(room, {
+            type: 'participant:updated',
+            participant: {
+              id: sender.id,
+              name: sender.name,
+              camOn: sender.camOn,
+              micOn: sender.micOn,
+              screenSharing: true,
+              handRaised: Boolean(sender.handRaised),
+              networkQuality: sender.networkQuality ?? 'good',
+              joinedAt: sender.joinedAt,
+            },
+          });
+        }
         if (room.sharedDocument) {
           clearPendingDocTimer(room);
           room.sharedDocument = null;
@@ -1519,20 +2591,24 @@ async function startServer(): Promise<void> {
       if (type === 'screen:relay-stop') {
         if (room.screenRelay && room.screenRelay.senderId === sender.id) {
           room.screenRelay = null;
-          broadcastToRoom(room, {
-            type: 'screen:relay-stop',
-            senderId: sender.id,
-          });
-          if (
-            !room.sharedSnapshot &&
-            !room.sharedDocument &&
-            !Array.from(room.participants.values()).some((p) => p.id !== sender.id && p.screenSharing)
-          ) {
-            room.presentationLayout = 'auto';
-            room.presentationViewport = { ...DEFAULT_VIEWPORT };
-            broadcastToRoom(room, { type: 'presentation:layout', layout: room.presentationLayout });
-            broadcastToRoom(room, { type: 'presentation:viewport', viewport: room.presentationViewport });
-          }
+        }
+        if (sender.screenSharing) {
+          sender.screenSharing = false;
+        }
+        broadcastToRoom(room, {
+          type: 'screen:relay-stop',
+          senderId: sender.id,
+        });
+        if (
+          !room.screenRelay &&
+          !room.sharedSnapshot &&
+          !room.sharedDocument &&
+          !Array.from(room.participants.values()).some((p) => p.id !== sender.id && p.screenSharing)
+        ) {
+          room.presentationLayout = 'auto';
+          room.presentationViewport = { ...DEFAULT_VIEWPORT };
+          broadcastToRoom(room, { type: 'presentation:layout', layout: room.presentationLayout });
+          broadcastToRoom(room, { type: 'presentation:viewport', viewport: room.presentationViewport });
         }
         return;
       }
@@ -1797,13 +2873,13 @@ async function startServer(): Promise<void> {
     ws.on('error', cleanupPeer);
   });
 
-  // Heartbeat check every 25s (allow 2 missed pings so low-spec laptops busy parsing don't get dropped)
+  // Heartbeat check every 15s (allow 8 missed pings -> ~120s / 2 minutes grace so mobile downloads or app-switches do not kick users)
   const heartbeat = setInterval(() => {
     for (const room of rooms.values()) {
       for (const peer of room.participants.values()) {
         if (!peer.isAlive) {
           peer.missedPings = (peer.missedPings || 0) + 1;
-          if (peer.missedPings >= 2) {
+          if (peer.missedPings >= 8) {
             peer.ws.terminate();
             continue;
           }
@@ -1816,7 +2892,7 @@ async function startServer(): Promise<void> {
         }
       }
     }
-  }, 25000);
+  }, 15000);
 
   wss.on('close', () => clearInterval(heartbeat));
 
@@ -1876,6 +2952,24 @@ async function startServer(): Promise<void> {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Zii You! (RapatOnline) server listening on http://0.0.0.0:${PORT}`);
+    void runMediaHealthCheck(true).then((health) => {
+      if (health.turn.configured && health.turn.healthy) {
+        console.log(`[TURN] Relay ready (${health.turn.url} | UDP:${health.turn.udpOk ? 'ok' : 'no'} TCP:${health.turn.tcpOk ? 'ok' : 'no'})`);
+      } else if (health.turn.error) {
+        console.warn(`[TURN] ${health.turn.error}`);
+      }
+      if (health.sfu.enabled && health.sfu.configured) {
+        if (!health.sfu.healthy) {
+          console.warn(`[LiveKit] ${health.sfu.error} — falling back cleanly to WebRTC P2P + TURN.`);
+        } else {
+          console.log(`[LiveKit] SFU credentials verified for ${health.sfu.url}`);
+        }
+      }
+    });
+    const healthTimer = setInterval(() => {
+      void runMediaHealthCheck(true).catch(() => undefined);
+    }, MEDIA_HEALTH_INTERVAL_MS);
+    healthTimer.unref?.();
   });
 }
 

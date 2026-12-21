@@ -40,10 +40,14 @@ import {
   Columns2,
   Rows2,
   AlertTriangle,
+  PhoneOff,
+  LogOut,
+  X,
 } from 'lucide-react';
 import type {
   AnnotationStroke,
   AnnotationTool,
+  AppDownloadsConfig,
   CameraAspectRatio,
   ChatMessage,
   EffectivePresentationLayout,
@@ -78,10 +82,11 @@ import {
 } from '../utils/presentation';
 
 
-const OffscreenAudioSink: React.FC<{ stream: MediaStream | null; audioOutputId?: string }> = ({
-  stream,
-  audioOutputId = '',
-}) => {
+const OffscreenAudioSink: React.FC<{
+  stream: MediaStream | null;
+  audioOutputId?: string;
+  onPlaybackBlocked?: (blocked: boolean) => void;
+}> = ({ stream, audioOutputId = '', onPlaybackBlocked }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   useEffect(() => {
     const el = audioRef.current;
@@ -93,18 +98,92 @@ const OffscreenAudioSink: React.FC<{ stream: MediaStream | null; audioOutputId?:
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
-    el.play().catch(() => undefined);
+    let cleanupUnlock: (() => void) | null = null;
+
+    const attemptPlay = () => {
+      if (!audioRef.current || !el.srcObject) return;
+      if (el.muted) el.muted = false;
+      el.volume = 1;
+      el.play()
+        .then(() => {
+          onPlaybackBlocked?.(false);
+        })
+        .catch(() => {
+          onPlaybackBlocked?.(true);
+          if (cleanupUnlock) return;
+          const retryPlay = () => {
+            window.removeEventListener('pointerdown', retryPlay);
+            window.removeEventListener('keydown', retryPlay);
+            window.removeEventListener('touchstart', retryPlay);
+            cleanupUnlock = null;
+            if (audioRef.current === el && el.srcObject) {
+              void el
+                .play()
+                .then(() => onPlaybackBlocked?.(false))
+                .catch(() => undefined);
+            }
+          };
+          window.addEventListener('pointerdown', retryPlay, { passive: true });
+          window.addEventListener('keydown', retryPlay, { passive: true });
+          window.addEventListener('touchstart', retryPlay, { passive: true });
+          cleanupUnlock = () => {
+            window.removeEventListener('pointerdown', retryPlay);
+            window.removeEventListener('keydown', retryPlay);
+            window.removeEventListener('touchstart', retryPlay);
+          };
+        });
+    };
+
+    const attachedTracks = new Set<MediaStreamTrack>();
+    const bindAudioTracks = () => {
+      for (const track of stream.getAudioTracks()) {
+        if (attachedTracks.has(track)) continue;
+        attachedTracks.add(track);
+        track.addEventListener('unmute', attemptPlay);
+      }
+    };
+    bindAudioTracks();
+
+    const onAddTrack = (ev: MediaStreamTrackEvent) => {
+      if (ev.track.kind === 'audio') {
+        bindAudioTracks();
+        attemptPlay();
+      }
+    };
+    const onPause = () => {
+      if (el.srcObject && document.visibilityState === 'visible') {
+        attemptPlay();
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && el.srcObject && el.paused) {
+        attemptPlay();
+      }
+    };
+
+    stream.addEventListener('addtrack', onAddTrack);
+    el.addEventListener('pause', onPause);
+    document.addEventListener('visibilitychange', onVisibility);
+    attemptPlay();
+
     return () => {
+      cleanupUnlock?.();
+      stream.removeEventListener('addtrack', onAddTrack);
+      el.removeEventListener('pause', onPause);
+      document.removeEventListener('visibilitychange', onVisibility);
+      for (const track of attachedTracks) {
+        track.removeEventListener('unmute', attemptPlay);
+      }
       el.pause();
       el.srcObject = null;
     };
-  }, [stream]);
+  }, [stream, onPlaybackBlocked]);
   useEffect(() => {
     const el = audioRef.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
     if (!el || typeof el.setSinkId !== 'function') return;
     el.setSinkId(audioOutputId || '').catch(() => undefined);
   }, [audioOutputId, stream]);
-  return <audio ref={audioRef} autoPlay playsInline />;
+  return <audio ref={audioRef} data-remote-audio="true" autoPlay playsInline />;
 };
 
 function createSpeakerTestWavBlob(): Blob {
@@ -216,6 +295,8 @@ interface MeetingRoomProps {
   onDeleteNote: (noteId: string) => Promise<void>;
   onSignIn: () => void;
   onLeaveRoom: () => void;
+  isHostOrCreator?: boolean;
+  onEndMeetingAll?: () => void;
   bgMode: VirtualBgMode;
   blurAmount: number;
   bgImageUrl: string | null;
@@ -231,6 +312,8 @@ interface MeetingRoomProps {
   onUploadBgFile: (file: File) => Promise<void> | void;
   onToggleBgMirror: () => void;
   onToggleMirrorSelfView: () => void;
+  audioPlaybackBlocked?: boolean;
+  onUnlockAudio?: () => void;
   isPcDevice?: boolean;
   cameraAspect?: CameraAspectRatio;
   onChangeCameraAspect?: (ratio: CameraAspectRatio) => void;
@@ -241,6 +324,8 @@ interface MeetingRoomProps {
   onSelectSpeaker?: (deviceId: string) => void;
   onRefreshDevices?: () => Promise<void> | void;
   lang?: AppLang;
+  appDownloadsConfig?: AppDownloadsConfig | null;
+  onOpenDownloadModal?: () => void;
 }
 
 export const MeetingRoom: React.FC<MeetingRoomProps> = ({
@@ -263,7 +348,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   remoteStreams,
   remoteScreenStreams,
   peerConnectionStates,
-  relayedScreen = null,
+  relayedScreen: rawRelayedScreen = null,
   handRaised = false,
   onToggleHandRaised,
   onVisiblePeersChange,
@@ -312,6 +397,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   onDeleteNote,
   onSignIn,
   onLeaveRoom,
+  isHostOrCreator = false,
+  onEndMeetingAll,
   bgMode,
   blurAmount,
   bgImageUrl,
@@ -327,6 +414,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   onUploadBgFile,
   onToggleBgMirror,
   onToggleMirrorSelfView,
+  audioPlaybackBlocked = false,
+  onUnlockAudio,
   isPcDevice = false,
   cameraAspect = '16:9',
   onChangeCameraAspect,
@@ -337,11 +426,16 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   onSelectSpeaker,
   onRefreshDevices,
   lang = 'id',
+  appDownloadsConfig,
+  onOpenDownloadModal,
 }) => {
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [bgModalOpen, setBgModalOpen] = useState(false);
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
-  const [audioMenuPos, setAudioMenuPos] = useState<{ left: number; bottom: number }>({ left: 16, bottom: 88 });
+  const [audioMenuPos, setAudioMenuPos] = useState<{ left: number; top?: number; bottom?: number }>({
+    left: 16,
+    bottom: 88,
+  });
   const [testingSpeaker, setTestingSpeaker] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
   const [sideTab, setSideTab] = useState<SidePanelTab>('none');
@@ -352,6 +446,11 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   const [infoOpen, setInfoOpen] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [endDialogOpen, setEndDialogOpen] = useState(false);
+  const [dockRevealed, setDockRevealed] = useState(true);
+  const [sinkAudioBlocked, setSinkAudioBlocked] = useState(false);
+  const dockHoveredRef = useRef(false);
+  const dockHideTimerRef = useRef<number | null>(null);
   const ultraLowRam = React.useMemo(() => isUltraLowRamDevice(), []);
   const audioCaretBtnRef = useRef<HTMLButtonElement | null>(null);
   const audioMenuRef = useRef<HTMLDivElement | null>(null);
@@ -385,7 +484,17 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
     origOffsetY: number;
   } | null>(null);
 
-  const remoteScreenEntry = Array.from(remoteScreenStreams.entries())[0];
+  const liveParticipantIds = new Set(participants.map((p) => p.id));
+  const relayedScreen =
+    rawRelayedScreen &&
+    (rawRelayedScreen.senderId === localPeerId || liveParticipantIds.has(rawRelayedScreen.senderId))
+      ? rawRelayedScreen
+      : null;
+
+  const remoteScreenEntry = Array.from(remoteScreenStreams.entries()).find(
+    ([pid, stream]) =>
+      liveParticipantIds.has(pid) && stream.getTracks().some((t) => t.readyState === 'live'),
+  );
   const activeScreenStream = localScreenStream ?? remoteScreenEntry?.[1] ?? null;
   const activeScreenOwnerName = localScreenStream
     ? `${localName} ${tr(lang, '(Anda)', '(You)')}`
@@ -394,6 +503,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
       : participants.find((p) => p.id === remoteScreenEntry?.[0])?.name || tr(lang, 'Peserta', 'Participant');
 
   const isLocalScreenSharing = Boolean(localScreenStream);
+  const isScreenShareActive = Boolean(activeScreenStream) || Boolean(relayedScreen);
   const hasPresentation =
     Boolean(activeScreenStream) ||
     Boolean(relayedScreen) ||
@@ -541,6 +651,108 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
       setPanMode(false);
     }
   }, [displayedViewport.scale, panMode]);
+
+  const useBottomScreenShareDock = hasPresentation;
+  const dockPinnedOpen = audioMenuOpen || shareModalOpen || bgModalOpen || endDialogOpen;
+
+  const clearDockHideTimer = () => {
+    if (dockHideTimerRef.current !== null) {
+      window.clearTimeout(dockHideTimerRef.current);
+      dockHideTimerRef.current = null;
+    }
+  };
+
+  const scheduleDockHide = (delayMs = 900) => {
+    if (!useBottomScreenShareDock || dockPinnedOpen) return;
+    clearDockHideTimer();
+    dockHideTimerRef.current = window.setTimeout(() => {
+      dockHideTimerRef.current = null;
+      if (!dockHoveredRef.current) {
+        setDockRevealed(false);
+      }
+    }, delayMs);
+  };
+
+  // Auto-hide floating bottom pill dock downward during screen share / presentation, and slide back up when active
+  useEffect(() => {
+    if (!useBottomScreenShareDock) {
+      clearDockHideTimer();
+      dockHoveredRef.current = false;
+      setDockRevealed(true);
+      return;
+    }
+
+    if (dockPinnedOpen) {
+      clearDockHideTimer();
+      setDockRevealed(true);
+      return;
+    }
+
+    // Briefly show at the bottom when presentation starts, then slide downward neatly
+    setDockRevealed(true);
+    clearDockHideTimer();
+    dockHideTimerRef.current = window.setTimeout(() => {
+      dockHideTimerRef.current = null;
+      if (!dockHoveredRef.current) {
+        setDockRevealed(false);
+      }
+    }, 2000);
+
+    const handlePointerMove = (e: MouseEvent) => {
+      const nearBottom = e.clientY >= window.innerHeight - 96;
+      if (nearBottom) {
+        clearDockHideTimer();
+        setDockRevealed(true);
+      } else if (!dockHoveredRef.current) {
+        if (dockHideTimerRef.current === null) {
+          dockHideTimerRef.current = window.setTimeout(() => {
+            dockHideTimerRef.current = null;
+            if (!dockHoveredRef.current) {
+              setDockRevealed(false);
+            }
+          }, 700);
+        }
+      }
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      const touch = e.touches[0];
+      if (!touch) return;
+      if (touch.clientY >= window.innerHeight - 96) {
+        dockHoveredRef.current = false;
+        setDockRevealed(true);
+        clearDockHideTimer();
+        dockHideTimerRef.current = window.setTimeout(() => {
+          dockHideTimerRef.current = null;
+          if (!dockHoveredRef.current) {
+            setDockRevealed(false);
+          }
+        }, 3200);
+      }
+    };
+
+    const handleWindowLeave = () => {
+      if (!dockHoveredRef.current) {
+        clearDockHideTimer();
+        dockHideTimerRef.current = window.setTimeout(() => {
+          dockHideTimerRef.current = null;
+          if (!dockHoveredRef.current) {
+            setDockRevealed(false);
+          }
+        }, 500);
+      }
+    };
+
+    window.addEventListener('mousemove', handlePointerMove, { passive: true });
+    window.addEventListener('touchstart', handleTouchStart, { passive: true });
+    document.addEventListener('mouseleave', handleWindowLeave);
+    return () => {
+      clearDockHideTimer();
+      window.removeEventListener('mousemove', handlePointerMove);
+      window.removeEventListener('touchstart', handleTouchStart);
+      document.removeEventListener('mouseleave', handleWindowLeave);
+    };
+  }, [useBottomScreenShareDock, dockPinnedOpen]);
 
   // Preload adjacent document pages for instant slide flipping (skipped on 2GB RAM devices to save memory)
   useEffect(() => {
@@ -999,10 +1211,8 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
     onVisiblePeersChange?.(visibleTileIdsKey ? visibleTileIdsKey.split(',') : []);
   }, [visibleTileIdsKey, onVisiblePeersChange]);
 
-  // Off-screen participants who have audio streams must remain audible
-  const offscreenAudioTiles = allTiles.filter(
-    (tile) => !tile.isLocal && !visibleTileIds.has(tile.participant.id) && Boolean(tile.stream),
-  );
+  // Keep ALL remote participants' audio in persistent dedicated <audio> sinks so layout/pin/cam changes never drop audio
+  const remoteAudioTiles = allTiles.filter((tile) => !tile.isLocal && Boolean(tile.stream));
 
   const activeGridColsCount = visibleTiles.length;
   const gridColsClass =
@@ -1117,41 +1327,36 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               {connectionState === 'connecting' ? tr(lang, 'Menghubungkan...', 'Connecting...') : tr(lang, 'Menghubungkan ulang...', 'Reconnecting...')}
             </span>
           )}
-        </div>
 
-        {/* Floating Green + Red bar when actively sharing screen/doc/snapshot */}
-        {(isLocalScreenSharing ||
-          (sharedDocument && sharedDocument.senderId === localPeerId) ||
-          (sharedSnapshot && sharedSnapshot.senderId === localPeerId)) && (
-          <div className="hidden md:flex items-center rounded-lg overflow-hidden border border-slate-200 dark:border-zinc-700 shadow-sm">
-            <div className="h-7 px-3 bg-[#10B981] text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap">
-              <MonitorUp className="w-3.5 h-3.5" />
-              <span>
-                {isLocalScreenSharing
-                  ? tr(lang, 'Anda sedang berbagi layar', 'You are sharing your screen')
-                  : sharedDocument
-                    ? `${tr(lang, 'Anda membagikan', 'You are sharing')} ${sharedDocument.title}`
-                    : tr(lang, 'Anda membagikan tangkapan layar', 'You are sharing a screenshot')}
-              </span>
-            </div>
+          {(audioPlaybackBlocked || sinkAudioBlocked) && (
             <button
               type="button"
-              onClick={
-                isLocalScreenSharing
-                  ? onStopFullScreenShare
-                  : sharedDocument
-                    ? onClearDocument
-                    : onClearSnapshot
-              }
-              className="h-7 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+              onClick={() => {
+                setSinkAudioBlocked(false);
+                onUnlockAudio?.();
+              }}
+              className="h-7 px-2.5 rounded-md bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 shadow-xs animate-pulse cursor-pointer whitespace-nowrap"
             >
-              Stop Share
+              <Volume2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{tr(lang, 'Aktifkan Suara', 'Enable Audio')}</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
 
         {/* Top-right: View Switcher + Fullscreen */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {appDownloadsConfig?.enabled && (
+            <button
+              type="button"
+              onClick={onOpenDownloadModal}
+              title={tr(lang, 'Download Aplikasi (.exe / .apk)', 'Download App (.exe / .apk)')}
+              className="h-7 px-2 rounded-md border border-[#0D9488]/30 bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 dark:hover:bg-teal-900/60 text-[11px] font-semibold text-[#0D9488] dark:text-[#2DD4BF] inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+            >
+              <Download className="w-3 h-3" />
+              <span className="hidden sm:inline">{tr(lang, 'Download', 'Download')}</span>
+            </button>
+          )}
+
           {!hasPresentation && (
             <button
               type="button"
@@ -1234,6 +1439,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           mediaRevision={tile.isLocal ? mediaRevision : 0}
                           audioOutputId={selectedSpeakerId}
                           iceConnectionState={tile.iceConnectionState}
+                          muteVideoAudio={!tile.isLocal}
                           compact
                           lang={lang}
                         />
@@ -1708,6 +1914,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           forcedAspect={tile.isLocal && isPcDevice ? cameraAspect : undefined}
                           mediaRevision={tile.isLocal ? mediaRevision : 0}
                           audioOutputId={selectedSpeakerId}
+                          muteVideoAudio={!tile.isLocal}
                           compact
                           lang={lang}
                         />
@@ -1750,6 +1957,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           mediaRevision={tile.isLocal ? mediaRevision : 0}
                           audioOutputId={selectedSpeakerId}
                           iceConnectionState={tile.iceConnectionState}
+                          muteVideoAudio={!tile.isLocal}
                           onTogglePin={() => setPinnedPeerId(tile.participant.id)}
                           compact
                           lang={lang}
@@ -1791,6 +1999,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                   mediaRevision={speakerFeaturedTile.isLocal ? mediaRevision : 0}
                   audioOutputId={selectedSpeakerId}
                   iceConnectionState={speakerFeaturedTile.iceConnectionState}
+                  muteVideoAudio={!speakerFeaturedTile.isLocal}
                   pinned={Boolean(pinnedPeerId)}
                   onTogglePin={pinnedPeerId ? () => setPinnedPeerId(null) : undefined}
                   raiseNameTag
@@ -1825,6 +2034,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       mediaRevision={tile.isLocal ? mediaRevision : 0}
                       audioOutputId={selectedSpeakerId}
                       iceConnectionState={tile.iceConnectionState}
+                      muteVideoAudio={!tile.isLocal}
                       raiseNameTag={isBottomRow}
                       lang={lang}
                       onTogglePin={
@@ -1901,22 +2111,119 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
             </div>
           )}
 
-          {/* Background Audio Sink for off-screen participants so their microphone is never cut off */}
-          <div className="sr-only pointer-events-none hidden" aria-hidden="true">
-            {offscreenAudioTiles.map((tile) => (
+          {/* Persistent Audio Sinks for ALL remote participants (no display:none so Safari/mobile never suspend audio) */}
+          <div className="sr-only pointer-events-none" aria-hidden="true">
+            {remoteAudioTiles.map((tile) => (
               <OffscreenAudioSink
                 key={tile.participant.id}
                 stream={tile.stream}
                 audioOutputId={selectedSpeakerId}
+                onPlaybackBlocked={setSinkAudioBlocked}
               />
             ))}
           </div>
           </main>
 
-          {/* Floating IG-style Pill Dock overlaid inside the stage frame */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-5 sm:bottom-7 short-landscape:bottom-2 z-30 px-2 sm:px-4 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] flex justify-center items-center">
+          {/* Subtle bottom reveal trigger bar shown during screen share when bottom dock is auto-hidden */}
+          {useBottomScreenShareDock && !dockRevealed && (
+            <div
+              onMouseEnter={() => {
+                dockHoveredRef.current = true;
+                clearDockHideTimer();
+                setDockRevealed(true);
+              }}
+              onClick={() => {
+                dockHoveredRef.current = false;
+                setDockRevealed(true);
+                scheduleDockHide(3200);
+              }}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setDockRevealed(true);
+                  scheduleDockHide(3200);
+                }
+              }}
+              aria-label={tr(lang, 'Tampilkan bilah kontrol', 'Show control bar')}
+              title={tr(lang, 'Arahkan kursor atau klik untuk membuka kontrol', 'Hover or click to reveal controls')}
+              className="absolute inset-x-0 bottom-0 h-9 z-30 flex items-end justify-center pb-2 cursor-pointer group"
+            >
+              <span className="w-20 h-1.5 rounded-full bg-slate-500/55 dark:bg-zinc-400/55 group-hover:bg-[#6D5CE7] group-hover:w-24 transition-all duration-200 shadow-xs" />
+            </div>
+          )}
+
+          {/* Floating IG-style Pill Dock: stays at BOTTOM; slides down & auto-hides during screen share, slides back up on activity */}
+          <div
+            className={`pointer-events-none absolute inset-x-0 z-30 px-2 sm:px-4 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] bottom-4 sm:bottom-6 short-landscape:bottom-2 flex flex-col justify-center items-center gap-1.5 transition-all duration-300 ease-out ${
+              useBottomScreenShareDock && !dockRevealed
+                ? 'translate-y-[calc(100%+2rem)] opacity-0'
+                : 'translate-y-0 opacity-100'
+            }`}
+          >
+            {/* Zoom-style sharing status bar directly ABOVE the bottom pill bar, ONLY for the person actively sharing */}
+            {useBottomScreenShareDock && isPresenter && (
+              <div
+                onMouseEnter={() => {
+                  dockHoveredRef.current = true;
+                  clearDockHideTimer();
+                  setDockRevealed(true);
+                }}
+                onMouseLeave={() => {
+                  dockHoveredRef.current = false;
+                  scheduleDockHide(700);
+                }}
+                className={`${
+                  !dockRevealed ? 'pointer-events-none' : 'pointer-events-auto'
+                } flex items-center rounded-lg overflow-hidden border border-slate-200/90 dark:border-zinc-700 shadow-md`}
+              >
+                <div className="h-7 px-3 bg-[#10B981] text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap">
+                  <MonitorUp className="w-3.5 h-3.5" />
+                  <span>
+                    {isLocalScreenSharing || relayedScreen?.senderId === localPeerId
+                      ? tr(lang, 'Anda sedang berbagi layar', 'You are sharing your screen')
+                      : sharedDocument
+                        ? `${tr(lang, 'Anda membagikan', 'You are sharing')} ${sharedDocument.title}`
+                        : tr(lang, 'Anda membagikan tangkapan layar', 'You are sharing a screenshot')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={
+                    isLocalScreenSharing || relayedScreen?.senderId === localPeerId
+                      ? onStopFullScreenShare
+                      : sharedDocument
+                        ? onClearDocument
+                        : onClearSnapshot
+                  }
+                  className="h-7 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  Stop Share
+                </button>
+              </div>
+            )}
+
             <footer
-              className={`pointer-events-auto max-w-[calc(100%-1rem)] rounded-full ${
+              onMouseEnter={() => {
+                dockHoveredRef.current = true;
+                clearDockHideTimer();
+                setDockRevealed(true);
+              }}
+              onMouseLeave={() => {
+                dockHoveredRef.current = false;
+                scheduleDockHide(700);
+              }}
+              onPointerDown={(e) => {
+                if (e.pointerType !== 'mouse' && useBottomScreenShareDock) {
+                  dockHoveredRef.current = false;
+                  setDockRevealed(true);
+                  scheduleDockHide(3200);
+                }
+              }}
+              className={`${
+                useBottomScreenShareDock && !dockRevealed ? 'pointer-events-none' : 'pointer-events-auto'
+              } max-w-[calc(100%-1rem)] rounded-full ${
                 ultraLowRam ? 'bg-white dark:bg-zinc-900' : 'bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md'
               } border-[1.5px] border-slate-400/75 dark:border-zinc-700 ring-1 ring-slate-300/60 dark:ring-zinc-800/80 shadow-[0_12px_32px_rgba(15,23,42,0.14)] px-2 sm:px-3 py-1.5 short-landscape:py-1 flex items-center gap-0.5 sm:gap-1 overflow-x-auto touch-pan-x`}
             >
@@ -2177,6 +2484,10 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (isHostOrCreator && onEndMeetingAll) {
+                  setEndDialogOpen(true);
+                  return;
+                }
                 if (document.fullscreenElement) {
                   document.exitFullscreen().catch(() => undefined);
                 }
@@ -2230,7 +2541,12 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
             ref={audioMenuRef}
             role="dialog"
             aria-label={tr(lang, 'Pengaturan Mikrofon dan Speaker', 'Microphone and Speaker Settings')}
-            style={{ left: `${audioMenuPos.left}px`, bottom: `${audioMenuPos.bottom}px` }}
+            style={{
+              left: `${audioMenuPos.left}px`,
+              ...(typeof audioMenuPos.top === 'number'
+                ? { top: `${audioMenuPos.top}px` }
+                : { bottom: `${audioMenuPos.bottom ?? 88}px` }),
+            }}
             className="fixed z-50 w-[min(300px,calc(100vw-1.5rem))] max-h-[min(65dvh,420px)] overflow-y-auto rounded-2xl bg-white dark:bg-zinc-900 border-[1.5px] border-slate-300 dark:border-zinc-700 shadow-[0_16px_40px_rgba(15,23,42,0.18)] py-2 text-xs text-slate-800 dark:text-slate-200"
           >
             <div className="px-3 py-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
@@ -2355,6 +2671,106 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
         onChangeCameraAspect={onChangeCameraAspect}
         lang={lang}
       />
+
+      {/* End Meeting Dialog (Host / Room Creator Only) */}
+      {endDialogOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setEndDialogOpen(false)}
+          className="fixed inset-0 z-[100] bg-slate-900/55 dark:bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-2xl p-5 space-y-4 text-slate-900 dark:text-slate-100"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-50">
+                  {tr(lang, 'Akhiri atau Keluar Rapat?', 'End or Leave Meeting?')}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 leading-relaxed">
+                  {tr(
+                    lang,
+                    'Sebagai host/pembuat room, Anda dapat mengakhiri rapat untuk semua peserta atau keluar sendiri tanpa menutup ruangan.',
+                    'As host/room creator, you can end the meeting for everyone or leave personally while keeping the meeting active.',
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEndDialogOpen(false)}
+                aria-label={tr(lang, 'Batal', 'Cancel')}
+                className="w-7 h-7 rounded-full hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500 flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEndDialogOpen(false);
+                  if (document.fullscreenElement) {
+                    document.exitFullscreen().catch(() => undefined);
+                  }
+                  onEndMeetingAll?.();
+                }}
+                className="w-full px-4 py-3 rounded-xl bg-[#E02828] hover:bg-[#C81E1E] text-white text-left flex items-center gap-3 transition-colors cursor-pointer"
+              >
+                <PhoneOff className="w-4 h-4 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-semibold leading-tight">
+                    {tr(lang, 'Akhiri Rapat untuk Semua', 'End Meeting for All')}
+                  </div>
+                  <div className="text-[11px] text-red-100/90 mt-0.5">
+                    {tr(
+                      lang,
+                      'Semua peserta dikeluarkan & share screen dihentikan.',
+                      'Removes all participants and stops screen sharing.',
+                    )}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setEndDialogOpen(false);
+                  if (document.fullscreenElement) {
+                    document.exitFullscreen().catch(() => undefined);
+                  }
+                  onLeaveRoom();
+                }}
+                className="w-full px-4 py-3 rounded-xl bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-800 dark:text-slate-100 text-left flex items-center gap-3 transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4 shrink-0 text-slate-600 dark:text-zinc-300" />
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-semibold leading-tight">
+                    {tr(lang, 'Keluar Sendiri (Rapat masih aktif)', 'Leave Yourself (Meeting stays active)')}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                    {tr(
+                      lang,
+                      'Peserta lain tetap dapat melanjutkan rapat.',
+                      'Other participants can keep talking inside the room.',
+                    )}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setEndDialogOpen(false)}
+                className="w-full h-9 rounded-lg text-xs font-medium text-slate-500 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+              >
+                {tr(lang, 'Batal', 'Cancel')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

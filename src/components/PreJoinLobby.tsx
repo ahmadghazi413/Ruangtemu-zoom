@@ -29,10 +29,12 @@ import {
   Clock,
   Mail,
   Globe,
+  CheckCircle2,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { useAudioLevel } from '../hooks/useAudioLevel';
 import type {
+  AppDownloadsConfig,
   CameraAspectRatio,
   DomainTransitionConfig,
   MeetingRecord,
@@ -48,6 +50,13 @@ import { ZiiYouLogo, getActiveBrandName, isZiiYouBrandActive } from './ZiiYouLog
 import { PoweredByBadge } from './PoweredByBadge';
 import { formatBytes, formatDuration, generateRoomSuffix, getInitials } from '../utils/audio';
 import {
+  buildWatermarkedBaseFilename,
+  formatIndexedDownloadFilename,
+  formatRemainingRetention,
+  getRecordingDownloadCount,
+  incrementRecordingDownloadCount,
+} from '../utils/recordingStorage';
+import {
   ROOM_CODE_PREFIX,
   buildInviteUrl,
   combineRoomWithPrefix,
@@ -56,7 +65,6 @@ import {
   formatScheduleRange,
   toDateTimeLocalValue,
 } from '../utils/invite';
-import { formatRemainingRetention } from '../utils/recordingStorage';
 import { getDateLocale, tr, type AppLang } from '../utils/i18n';
 
 
@@ -142,6 +150,9 @@ interface PreJoinLobbyProps {
   onAnnouncementSaved?: (config: SiteAnnouncementConfig) => void;
   onPreviewAnnouncement?: (draftConfig: SiteAnnouncementConfig) => void;
   openAdminTrigger?: number;
+  appDownloadsConfig?: AppDownloadsConfig | null;
+  onOpenDownloadModal?: () => void;
+  onDownloadsSaved?: (config: AppDownloadsConfig) => void;
 }
 
 type LobbyModal = 'none' | 'new' | 'join' | 'schedule' | 'login' | 'recordings';
@@ -245,6 +256,9 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   onAnnouncementSaved,
   onPreviewAnnouncement,
   openAdminTrigger = 0,
+  appDownloadsConfig,
+  onOpenDownloadModal,
+  onDownloadsSaved,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [activeModal, setActiveModal] = useState<LobbyModal>(() =>
@@ -253,7 +267,43 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   const [bgModalOpen, setBgModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const newNameInputRef = useRef<HTMLInputElement | null>(null);
+  const joinNameInputRef = useRef<HTMLInputElement | null>(null);
   const [logoCheckedById, setLogoCheckedById] = useState<Record<string, boolean>>({});
+  const [downloadedByKey, setDownloadedByKey] = useState<Record<string, boolean>>({});
+  const [downloadCountByKey, setDownloadCountByKey] = useState<Record<string, number>>({});
+  const [newNameError, setNewNameError] = useState<string | null>(null);
+  const [joinNameError, setJoinNameError] = useState<string | null>(null);
+  const [mediaHealthIssue, setMediaHealthIssue] = useState(false);
+
+  const isAdminUser = user?.email === 'ahmadghazi413@gmail.com';
+
+  useEffect(() => {
+    if (!isAdminUser) {
+      setMediaHealthIssue(false);
+      return;
+    }
+    let active = true;
+    const checkHealth = async () => {
+      try {
+        const res = await fetch('/api/server/media-health', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as { health?: { hasIssue?: boolean }; hasIssue?: boolean };
+        const health = data?.health ?? data;
+        if (active) {
+          setMediaHealthIssue(Boolean(health?.hasIssue));
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+    void checkHealth();
+    const timer = window.setInterval(() => void checkHealth(), 5 * 60 * 1000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isAdminUser, adminModalOpen]);
 
   useEffect(() => {
     setAvatarFailed(false);
@@ -350,6 +400,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   const openModal = (modal: LobbyModal) => {
     if (modal === 'new') {
       setNewRoomError(null);
+      setNewNameError(null);
       setNewRoomSuffix(generateRoomSuffix());
     }
     if (modal === 'schedule') {
@@ -358,6 +409,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     }
     if (modal === 'join') {
       setJoinFieldError(null);
+      setJoinNameError(null);
       if (incomingInvite?.roomCode) {
         setJoinSuffix(extractRoomSuffix(incomingInvite.roomCode));
       } else if (!roomError) {
@@ -402,6 +454,18 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     e.preventDefault();
     onClearRoomError();
     setNewRoomError(null);
+    setNewNameError(null);
+    if (!name.trim()) {
+      setNewNameError(
+        tr(
+          lang,
+          'Wajib isi nama Anda terlebih dahulu sebelum memulai rapat.',
+          'Please enter your name before starting the meeting.',
+        ),
+      );
+      newNameInputRef.current?.focus();
+      return;
+    }
     const cleanSuffix = extractRoomSuffix(newRoomSuffix);
     if (cleanSuffix.length < 3) {
       setNewRoomError(
@@ -422,6 +486,18 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     e.preventDefault();
     onClearRoomError();
     setJoinFieldError(null);
+    setJoinNameError(null);
+    if (!name.trim()) {
+      setJoinNameError(
+        tr(
+          lang,
+          'Wajib isi nama Anda terlebih dahulu sebelum masuk rapat.',
+          'Please enter your name before joining the meeting.',
+        ),
+      );
+      joinNameInputRef.current?.focus();
+      return;
+    }
     const cleanSuffix = extractRoomSuffix(joinSuffix);
     if (cleanSuffix.length < 3) {
       setJoinFieldError(
@@ -555,7 +631,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
         <div className="absolute inset-x-0 bottom-0 p-2 sm:p-3 bg-gradient-to-t from-slate-900/80 via-slate-900/40 to-transparent flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <span className="px-2 py-0.5 rounded bg-slate-900/75 text-[11px] font-medium text-white truncate max-w-[110px] sm:max-w-[140px]">
-              {name.trim() || tr(lang, 'Peserta', 'Participant')}
+              {name.trim() || tr(lang, 'Isi nama Anda', 'Enter your name')}
             </span>
             {micOn && (
               <div className="w-10 sm:w-12 h-1.5 rounded-full bg-white/25 overflow-hidden shrink-0" aria-label={tr(lang, 'Level mikrofon', 'Mic level')}>
@@ -761,17 +837,49 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
           </nav>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {appDownloadsConfig?.enabled && (
+              <button
+                type="button"
+                onClick={onOpenDownloadModal}
+                title={tr(lang, 'Download Aplikasi (.exe / .apk)', 'Download App (.exe / .apk)')}
+                className="h-8 px-2.5 rounded-lg border border-[#0D9488]/30 bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 dark:hover:bg-teal-900/60 text-xs font-semibold text-[#0D9488] dark:text-[#2DD4BF] inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{tr(lang, 'Download', 'Download')}</span>
+              </button>
+            )}
+
             {authReady && (
               <>
-                {user?.email === 'ahmadghazi413@gmail.com' && (
+                {isAdminUser && (
                   <button
                     type="button"
                     onClick={() => setAdminModalOpen(true)}
-                    title={tr(lang, 'Setting, Analytics & Spectator', 'Settings, Analytics & Spectator')}
-                    className="h-8 px-2.5 rounded-lg border border-[#6D5CE7]/30 bg-violet-50 dark:bg-violet-950/60 hover:bg-violet-100 dark:hover:bg-violet-900/60 text-xs font-semibold text-[#6D5CE7] dark:text-[#A78BFA] inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                    title={
+                      mediaHealthIssue
+                        ? tr(
+                            lang,
+                            'Setting Admin — Perlu perhatian: ada kendala pada server SFU / TURN',
+                            'Admin Settings — Attention needed: SFU / TURN server issue detected',
+                          )
+                        : tr(lang, 'Setting, Analytics & Spectator', 'Settings, Analytics & Spectator')
+                    }
+                    className={`relative h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                      mediaHealthIssue
+                        ? 'border-red-400/70 dark:border-red-500/70 bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-900/50 text-red-700 dark:text-red-300'
+                        : 'border-[#6D5CE7]/30 bg-violet-50 dark:bg-violet-950/60 hover:bg-violet-100 dark:hover:bg-violet-900/60 text-[#6D5CE7] dark:text-[#A78BFA]'
+                    }`}
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">{tr(lang, 'Setting', 'Settings')}</span>
+                    {mediaHealthIssue && (
+                      <span
+                        aria-label={tr(lang, 'Ada kendala server SFU atau TURN', 'SFU or TURN server issue')}
+                        className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center shadow-sm ring-2 ring-white dark:ring-zinc-950"
+                      >
+                        !
+                      </span>
+                    )}
                   </button>
                 )}
 
@@ -1263,17 +1371,28 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
 
                   <label className="block space-y-1">
                     <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
-                      {tr(lang, 'Nama Tampilan', 'Display Name')}
+                      {tr(lang, 'Nama Tampilan', 'Display Name')} <span className="text-red-500">*</span>
                     </span>
                     <input
+                      ref={newNameInputRef}
                       type="text"
                       value={name}
-                      onChange={(e) => onNameChange(e.target.value)}
+                      onChange={(e) => {
+                        setNewNameError(null);
+                        onNameChange(e.target.value);
+                      }}
                       placeholder={tr(lang, 'Masukkan nama Anda', 'Enter your name')}
                       maxLength={40}
                       required
-                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#EA580C] focus:bg-white dark:focus:bg-zinc-900"
+                      className={`w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:bg-white dark:focus:bg-zinc-900 ${
+                        newNameError
+                          ? 'border-red-500 focus:border-red-500'
+                          : 'border-slate-200 dark:border-zinc-700 focus:border-[#EA580C]'
+                      }`}
                     />
+                    {newNameError && (
+                      <p className="text-[11px] text-red-600 dark:text-red-400 pt-0.5">{newNameError}</p>
+                    )}
                   </label>
 
                   <div className="space-y-1">
@@ -1388,25 +1507,34 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                     </div>
                   )}
 
-                  {(authError || roomError || joinFieldError) && (
+                  {(authError || roomError || joinFieldError || joinNameError) && (
                     <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/70 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
-                      <span>{joinFieldError || roomError || authError}</span>
+                      <span>{joinNameError || joinFieldError || roomError || authError}</span>
                     </div>
                   )}
 
                   <label className="block space-y-1">
                     <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
-                      {user ? tr(lang, 'Nama Tampilan', 'Display Name') : tr(lang, 'Nama Anda', 'Your Name')}
+                      {user ? tr(lang, 'Nama Tampilan', 'Display Name') : tr(lang, 'Nama Anda', 'Your Name')} <span className="text-red-500">*</span>
                     </span>
                     <input
+                      ref={joinNameInputRef}
                       type="text"
                       value={name}
-                      onChange={(e) => onNameChange(e.target.value)}
+                      onChange={(e) => {
+                        setJoinNameError(null);
+                        onClearRoomError();
+                        onNameChange(e.target.value);
+                      }}
                       placeholder={tr(lang, 'Masukkan nama Anda', 'Enter your name')}
                       maxLength={40}
                       required
-                      className="w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#10B981] focus:bg-white dark:focus:bg-zinc-900"
+                      className={`w-full h-10 px-3.5 rounded-lg bg-slate-50 dark:bg-zinc-950 border text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:bg-white dark:focus:bg-zinc-900 ${
+                        joinNameError
+                          ? 'border-red-500 focus:border-red-500'
+                          : 'border-slate-200 dark:border-zinc-700 focus:border-[#10B981]'
+                      }`}
                     />
                   </label>
 
@@ -1717,9 +1845,18 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                             ? clip.watermarkedSizeBytes
                             : clip.sizeBytes;
                         const brandSlug = isZiiYouBrandActive() ? 'ziiyou' : 'rapatonline';
-                        const downloadFilename = includeLogo
-                          ? clip.filename.replace(/(\.[^.]+)$/, `-${brandSlug}$1`)
-                          : clip.filename;
+                        const dlKey = `${clip.id}:${includeLogo ? 'wm' : 'clean'}`;
+                        const baseDownloadFilename = buildWatermarkedBaseFilename(
+                          clip.filename,
+                          includeLogo,
+                          brandSlug,
+                        );
+                        const priorCount =
+                          downloadCountByKey[dlKey] ?? getRecordingDownloadCount(dlKey);
+                        const downloadFilename = formatIndexedDownloadFilename(
+                          baseDownloadFilename,
+                          priorCount,
+                        );
 
                         return (
                           <div
@@ -1786,24 +1923,55 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                                 </label>
                               )}
 
-                              <div className="flex items-center gap-2">
-                                <a
-                                  href={activeUrl}
-                                  download={downloadFilename}
-                                  className="flex-1 h-8 px-3 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>{isMp4 ? tr(lang, 'Unduh MP4', 'Download MP4') : tr(lang, 'Unduh WebM', 'Download WebM')}</span>
-                                </a>
-                                <button
-                                  type="button"
-                                  onClick={() => onDeleteRecording(clip.id)}
-                                  aria-label={tr(lang, 'Hapus rekaman', 'Delete recording')}
-                                  className="h-8 w-8 rounded-lg bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/60 border border-slate-200 dark:border-zinc-700 text-slate-500 hover:text-red-600 flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
+                              {(() => {
+                                const isDownloaded = Boolean(downloadedByKey[dlKey]);
+                                const triggerDownload = () => {
+                                  const nextCount = incrementRecordingDownloadCount(dlKey);
+                                  setDownloadCountByKey((prev) => ({ ...prev, [dlKey]: nextCount }));
+                                  setDownloadedByKey((prev) => ({ ...prev, [dlKey]: true }));
+                                };
+                                return (
+                                  <div className="flex items-center gap-2">
+                                    {isDownloaded ? (
+                                      <>
+                                        <div className="flex-1 h-8 px-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 min-w-0">
+                                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                          <span className="truncate">{tr(lang, 'Download sudah berhasil', 'Download succeeded')}</span>
+                                        </div>
+                                        <a
+                                          href={activeUrl}
+                                          download={downloadFilename}
+                                          onClick={triggerDownload}
+                                          title={tr(lang, 'Ulangi download', 'Download again')}
+                                          aria-label={tr(lang, 'Ulangi download', 'Download again')}
+                                          className="h-8 px-2.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors shrink-0"
+                                        >
+                                          <RefreshCw className="w-3.5 h-3.5" />
+                                          <Download className="w-3 h-3" />
+                                        </a>
+                                      </>
+                                    ) : (
+                                      <a
+                                        href={activeUrl}
+                                        download={downloadFilename}
+                                        onClick={triggerDownload}
+                                        className="flex-1 h-8 px-3 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                                      >
+                                        <Download className="w-3.5 h-3.5" />
+                                        <span>{isMp4 ? tr(lang, 'Unduh MP4', 'Download MP4') : tr(lang, 'Unduh WebM', 'Download WebM')}</span>
+                                      </a>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => onDeleteRecording(clip.id)}
+                                      aria-label={tr(lang, 'Hapus rekaman', 'Delete recording')}
+                                      className="h-8 w-8 rounded-lg bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/60 border border-slate-200 dark:border-zinc-700 text-slate-500 hover:text-red-600 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                );
+                              })()}
                             </div>
                           </div>
                         );
@@ -1994,6 +2162,8 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
           setAdminModalOpen(false);
           onPreviewAnnouncement?.(draftConfig);
         }}
+        onDownloadsSaved={onDownloadsSaved}
+        onMediaHealthChange={setMediaHealthIssue}
       />
 
       <BackgroundModal

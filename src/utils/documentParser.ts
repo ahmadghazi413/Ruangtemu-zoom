@@ -493,14 +493,76 @@ function parseHexColor(val: string | null | undefined, fallback = '#0F172A'): st
   if (!val) return fallback;
   const clean = val.trim().replace(/^#/, '');
   if (/^[0-9A-Fa-f]{6}$/.test(clean)) return `#${clean}`;
+  if (/^[0-9A-Fa-f]{3}$/.test(clean)) {
+    return `#${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`;
+  }
   return fallback;
 }
 
 function hexToRgb(hex: string): { r: number; g: number; b: number } {
-  const clean = hex.replace('#', '');
-  const n = parseInt(clean, 16);
+  const clean = hex.trim();
+  const rgbaMatch = clean.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i);
+  if (rgbaMatch) {
+    return { r: Number(rgbaMatch[1]), g: Number(rgbaMatch[2]), b: Number(rgbaMatch[3]) };
+  }
+  const stripped = clean.replace('#', '');
+  const n = parseInt(stripped, 16);
   if (!Number.isFinite(n)) return { r: 15, g: 23, b: 42 };
   return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+
+function rgbToHsl(r: number, g: number, b: number): { h: number; s: number; l: number } {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  let h = 0;
+  let s = 0;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case rn:
+        h = (gn - bn) / d + (gn < bn ? 6 : 0);
+        break;
+      case gn:
+        h = (bn - rn) / d + 2;
+        break;
+      default:
+        h = (rn - gn) / d + 4;
+        break;
+    }
+    h /= 6;
+  }
+  return { h, s, l };
+}
+
+function hslToRgb(h: number, s: number, l: number): { r: number; g: number; b: number } {
+  const hue = ((h % 1) + 1) % 1;
+  const sat = Math.max(0, Math.min(1, s));
+  const lum = Math.max(0, Math.min(1, l));
+  if (sat === 0) {
+    const v = lum * 255;
+    return { r: v, g: v, b: v };
+  }
+  const hue2rgb = (p: number, q: number, t: number) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  const q = lum < 0.5 ? lum * (1 + sat) : lum + sat - lum * sat;
+  const p = 2 * lum - q;
+  return {
+    r: hue2rgb(p, q, hue + 1 / 3) * 255,
+    g: hue2rgb(p, q, hue) * 255,
+    b: hue2rgb(p, q, hue - 1 / 3) * 255,
+  };
 }
 
 function isDarkHex(hex: string): boolean {
@@ -532,13 +594,25 @@ const PRESET_COLOR_MAP: Record<string, string> = {
   grey: '#64748B',
   dkgray: '#334155',
   ltgray: '#CBD5E1',
+  dkslate: '#1E293B',
   orange: '#F97316',
   purple: '#8B5CF6',
   navy: '#1E3A8A',
   teal: '#0D9488',
+  gold: '#F59E0B',
+  silver: '#CBD5E1',
+  brown: '#78350F',
+  pink: '#EC4899',
+  violet: '#7C3AED',
+  indigo: '#4F46E5',
+  lime: '#84CC16',
+  maroon: '#7F1D1D',
+  olive: '#65A30D',
+  aqua: '#06B6D4',
 };
 
-function findFirstByLocalName(parent: Element | Document, localName: string): Element | null {
+function findFirstByLocalName(parent: Element | Document | null | undefined, localName: string): Element | null {
+  if (!parent) return null;
   const all = parent.getElementsByTagName('*');
   for (let i = 0; i < all.length; i++) {
     if (all[i].localName === localName) return all[i];
@@ -554,9 +628,19 @@ function findDirectChildrenByLocalName(parent: Element, localName: string): Elem
   return out;
 }
 
+function findFirstDirectChild(parent: Element | null | undefined, localName: string): Element | null {
+  if (!parent) return null;
+  for (let i = 0; i < parent.children.length; i++) {
+    if (parent.children[i].localName === localName) return parent.children[i];
+  }
+  return null;
+}
+
 function applyColorModifiers(baseHex: string, colorEl: Element): string {
   let { r, g, b } = hexToRgb(baseHex);
   let alpha = 1;
+  const rgbaMatch = baseHex.match(/^rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)$/i);
+  if (rgbaMatch) alpha = Number(rgbaMatch[1]);
 
   for (const mod of Array.from(colorEl.children)) {
     const valNum = Number(mod.getAttribute('val'));
@@ -571,20 +655,37 @@ function applyColorModifiers(baseHex: string, colorEl: Element): string {
       r = r * frac;
       g = g * frac;
       b = b * frac;
-    } else if (name === 'lumMod') {
-      r = r * frac;
-      g = g * frac;
-      b = b * frac;
-    } else if (name === 'lumOff') {
-      r = r + 255 * frac;
-      g = g + 255 * frac;
-      b = b + 255 * frac;
+    } else if (name === 'lumMod' || name === 'lumOff' || name === 'satMod' || name === 'satOff' || name === 'hueMod' || name === 'hueOff') {
+      const hsl = rgbToHsl(r, g, b);
+      if (name === 'lumMod') hsl.l = Math.max(0, Math.min(1, hsl.l * frac));
+      else if (name === 'lumOff') hsl.l = Math.max(0, Math.min(1, hsl.l + frac));
+      else if (name === 'satMod') hsl.s = Math.max(0, Math.min(1, hsl.s * frac));
+      else if (name === 'satOff') hsl.s = Math.max(0, Math.min(1, hsl.s + frac));
+      else if (name === 'hueMod') hsl.h = hsl.h * frac;
+      else if (name === 'hueOff') hsl.h = hsl.h + valNum / (60000 * 360);
+      const next = hslToRgb(hsl.h, hsl.s, hsl.l);
+      r = next.r;
+      g = next.g;
+      b = next.b;
     } else if (name === 'alpha') {
       alpha = frac;
+    } else if (name === 'alphaMod') {
+      alpha *= frac;
+    } else if (name === 'alphaOff') {
+      alpha += frac;
+    } else if (name === 'inv') {
+      r = 255 - r;
+      g = 255 - g;
+      b = 255 - b;
+    } else if (name === 'gray') {
+      const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+      r = gray;
+      g = gray;
+      b = gray;
     }
   }
 
-  return rgbToHex(r, g, b, alpha);
+  return rgbToHex(r, g, b, Math.max(0, Math.min(1, alpha)));
 }
 
 function resolveColorNode(
@@ -592,16 +693,20 @@ function resolveColorNode(
   themeColors: Record<string, string>,
   clrMap: Record<string, string>,
   fallback: string | null = null,
+  phClr: string | null = null,
 ): string | null {
   if (!node) return fallback;
-  const srgb = findFirstByLocalName(node, 'srgbClr');
+  const srgb = findFirstDirectChild(node, 'srgbClr') || findFirstByLocalName(node, 'srgbClr');
   if (srgb) {
     const base = parseHexColor(srgb.getAttribute('val'), fallback ?? '#0F172A');
     return applyColorModifiers(base, srgb);
   }
-  const scheme = findFirstByLocalName(node, 'schemeClr');
+  const scheme = findFirstDirectChild(node, 'schemeClr') || findFirstByLocalName(node, 'schemeClr');
   if (scheme) {
     const rawVal = scheme.getAttribute('val') || '';
+    if (rawVal === 'phClr' && phClr) {
+      return applyColorModifiers(phClr, scheme);
+    }
     const mapped =
       clrMap[rawVal] ||
       (rawVal === 'tx1'
@@ -613,22 +718,40 @@ function resolveColorNode(
             : rawVal === 'bg2'
               ? clrMap.bg2 || 'lt2'
               : rawVal);
-    const base = themeColors[mapped] || themeColors[rawVal];
+    const base = themeColors[mapped] || themeColors[rawVal] || (rawVal === 'phClr' ? phClr : null);
     if (!base) return fallback;
     return applyColorModifiers(base, scheme);
   }
-  const prst = findFirstByLocalName(node, 'prstClr');
+  const prst = findFirstDirectChild(node, 'prstClr') || findFirstByLocalName(node, 'prstClr');
   if (prst) {
     const val = (prst.getAttribute('val') || '').toLowerCase();
     const base = PRESET_COLOR_MAP[val];
     if (base) return applyColorModifiers(base, prst);
   }
-  const sys = findFirstByLocalName(node, 'sysClr');
+  const sys = findFirstDirectChild(node, 'sysClr') || findFirstByLocalName(node, 'sysClr');
   if (sys) {
     const base = parseHexColor(sys.getAttribute('lastClr'), fallback ?? '#0F172A');
     return applyColorModifiers(base, sys);
   }
+  const hslEl = findFirstDirectChild(node, 'hslClr') || findFirstByLocalName(node, 'hslClr');
+  if (hslEl) {
+    const h = Number(hslEl.getAttribute('hue') || 0) / (60000 * 360);
+    const s = Number(hslEl.getAttribute('sat') || 0) / 100000;
+    const l = Number(hslEl.getAttribute('lum') || 0) / 100000;
+    const rgb = hslToRgb(h, s, l);
+    return applyColorModifiers(rgbToHex(rgb.r, rgb.g, rgb.b), hslEl);
+  }
   return fallback;
+}
+
+interface ParsedThemeData {
+  colors: Record<string, string>;
+  majorFont: string;
+  minorFont: string;
+  fillStyleLst: Element[];
+  bgFillStyleLst: Element[];
+  lnStyleLst: Element[];
+  rels: ParsedRels;
 }
 
 interface ParsedRels {
@@ -654,7 +777,8 @@ async function parseZipRels(
         const id = relNodes[i].getAttribute('Id');
         const target = relNodes[i].getAttribute('Target');
         const type = relNodes[i].getAttribute('Type') || '';
-        if (id && target) {
+        const mode = relNodes[i].getAttribute('TargetMode') || '';
+        if (id && target && mode.toLowerCase() !== 'external') {
           const resolved = resolveZipTarget(baseFolder, target);
           byId.set(id, resolved);
           if (type) byType.set(type, resolved);
@@ -699,7 +823,7 @@ async function loadZipImageCached(
     const objectUrl = URL.createObjectURL(typedBlob);
     try {
       const img = await loadImage(objectUrl);
-      const maxCacheEntries = isUltraLowRamDevice() ? 12 : 35;
+      const maxCacheEntries = isUltraLowRamDevice() ? 16 : 48;
       if (cache.size > maxCacheEntries) {
         const firstKey = cache.keys().next().value;
         if (firstKey !== undefined) cache.delete(firstKey);
@@ -721,8 +845,35 @@ function getEmbedRelId(el: Element | null): string | null {
     el.getAttribute('r:embed') ||
     el.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'embed') ||
     el.getAttribute('r:link') ||
+    el.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'link') ||
     null
   );
+}
+
+function getRelIdAttr(el: Element | null, localAttr = 'id'): string | null {
+  if (!el) return null;
+  return (
+    el.getAttribute(`r:${localAttr}`) ||
+    el.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', localAttr) ||
+    null
+  );
+}
+
+function resolveFontFamily(rawTypeface: string | null | undefined, theme: ParsedThemeData): string {
+  const clean = (rawTypeface || '').trim();
+  if (!clean) return `"Plus Jakarta Sans", "Segoe UI", Arial, sans-serif`;
+  if (clean === '+mj-lt' || clean === '+mj-ea' || clean === '+mj-cs') {
+    return theme.majorFont
+      ? `"${theme.majorFont}", "Plus Jakarta Sans", "Segoe UI", Arial, sans-serif`
+      : `"Plus Jakarta Sans", "Segoe UI", Arial, sans-serif`;
+  }
+  if (clean === '+mn-lt' || clean === '+mn-ea' || clean === '+mn-cs') {
+    return theme.minorFont
+      ? `"${theme.minorFont}", "Plus Jakarta Sans", "Segoe UI", Arial, sans-serif`
+      : `"Plus Jakarta Sans", "Segoe UI", Arial, sans-serif`;
+  }
+  const safe = clean.replace(/"/g, '');
+  return `"${safe}", "Plus Jakarta Sans", "Segoe UI", Arial, sans-serif`;
 }
 
 function buildCanvasGradient(
@@ -731,44 +882,878 @@ function buildCanvasGradient(
   box: { x: number; y: number; w: number; h: number },
   themeColors: Record<string, string>,
   clrMap: Record<string, string>,
+  phClr: string | null = null,
 ): CanvasGradient | null {
-  const gsLst = findFirstByLocalName(gradEl, 'gsLst');
+  const gsLst = findFirstDirectChild(gradEl, 'gsLst') || findFirstByLocalName(gradEl, 'gsLst');
   if (!gsLst) return null;
   const stops = findDirectChildrenByLocalName(gsLst, 'gs');
   if (stops.length === 0) return null;
 
-  const lin = findFirstByLocalName(gradEl, 'lin');
-  const angRaw = Number(lin?.getAttribute('ang') ?? 5400000); // default 90deg top->bottom
-  const rad = ((Number.isFinite(angRaw) ? angRaw / 60000 : 90) * Math.PI) / 180;
-  const cx = box.x + box.w / 2;
-  const cy = box.y + box.h / 2;
-  const dx = Math.cos(rad) * (box.w / 2);
-  const dy = Math.sin(rad) * (box.h / 2);
-  const gradient = ctx.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
-
   const parsedStops = stops
     .map((gs) => {
       const pos = Math.max(0, Math.min(1, Number(gs.getAttribute('pos') || 0) / 100000));
-      const color = resolveColorNode(gs, themeColors, clrMap, null);
+      const color = resolveColorNode(gs, themeColors, clrMap, null, phClr);
       return color ? { pos, color } : null;
     })
     .filter((s): s is { pos: number; color: string } => Boolean(s))
     .sort((a, b) => a.pos - b.pos);
 
   if (parsedStops.length === 0) return null;
+
+  const pathEl = findFirstDirectChild(gradEl, 'path');
+  let gradient: CanvasGradient;
+  if (pathEl) {
+    const fillToRect = findFirstDirectChild(pathEl, 'fillToRect');
+    const l = Number(fillToRect?.getAttribute('l') ?? 50000) / 100000;
+    const t = Number(fillToRect?.getAttribute('t') ?? 50000) / 100000;
+    const r = Number(fillToRect?.getAttribute('r') ?? 50000) / 100000;
+    const b = Number(fillToRect?.getAttribute('b') ?? 50000) / 100000;
+    const cx = box.x + box.w * ((l + (1 - r)) / 2);
+    const cy = box.y + box.h * ((t + (1 - b)) / 2);
+    const outerR = Math.max(
+      1,
+      Math.hypot(Math.max(cx - box.x, box.x + box.w - cx), Math.max(cy - box.y, box.y + box.h - cy)),
+    );
+    gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, outerR);
+  } else {
+    const lin = findFirstDirectChild(gradEl, 'lin');
+    const angRaw = Number(lin?.getAttribute('ang') ?? 5400000); // default 90deg top->bottom
+    const rad = ((Number.isFinite(angRaw) ? angRaw / 60000 : 90) * Math.PI) / 180;
+    const cx = box.x + box.w / 2;
+    const cy = box.y + box.h / 2;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const halfSpan = (Math.abs(box.w * cos) + Math.abs(box.h * sin)) / 2;
+    gradient = ctx.createLinearGradient(
+      cx - cos * halfSpan,
+      cy - sin * halfSpan,
+      cx + cos * halfSpan,
+      cy + sin * halfSpan,
+    );
+  }
+
   for (const s of parsedStops) {
     gradient.addColorStop(s.pos, s.color);
   }
   return gradient;
 }
 
+function buildPatternFill(
+  ctx: CanvasRenderingContext2D,
+  pattEl: Element,
+  themeColors: Record<string, string>,
+  clrMap: Record<string, string>,
+  phClr: string | null = null,
+): CanvasPattern | string | null {
+  const prst = (pattEl.getAttribute('prst') || '').toLowerCase();
+  const fgClr = resolveColorNode(findFirstDirectChild(pattEl, 'fgClr'), themeColors, clrMap, '#64748B', phClr) || '#64748B';
+  const bgClr = resolveColorNode(findFirstDirectChild(pattEl, 'bgClr'), themeColors, clrMap, 'rgba(255,255,255,0)', phClr) || 'rgba(255,255,255,0)';
+  if (typeof document === 'undefined') return fgClr;
+  const pCanvas = document.createElement('canvas');
+  pCanvas.width = 12;
+  pCanvas.height = 12;
+  const pCtx = pCanvas.getContext('2d');
+  if (!pCtx) return fgClr;
+  pCtx.fillStyle = bgClr;
+  pCtx.fillRect(0, 0, 12, 12);
+  pCtx.strokeStyle = fgClr;
+  pCtx.fillStyle = fgClr;
+  pCtx.lineWidth = 1.5;
+  if (prst.includes('horz') || prst.includes('dashhorz')) {
+    pCtx.beginPath();
+    pCtx.moveTo(0, 6);
+    pCtx.lineTo(12, 6);
+    pCtx.stroke();
+  } else if (prst.includes('vert') || prst.includes('dashvert')) {
+    pCtx.beginPath();
+    pCtx.moveTo(6, 0);
+    pCtx.lineTo(6, 12);
+    pCtx.stroke();
+  } else if (prst.includes('grid') || prst.includes('cross')) {
+    pCtx.beginPath();
+    pCtx.moveTo(0, 6);
+    pCtx.lineTo(12, 6);
+    pCtx.moveTo(6, 0);
+    pCtx.lineTo(6, 12);
+    pCtx.stroke();
+  } else if (prst.includes('pct') || prst.includes('dot') || prst.includes('conf')) {
+    pCtx.fillRect(2, 2, 2.5, 2.5);
+    pCtx.fillRect(8, 8, 2.5, 2.5);
+  } else {
+    pCtx.beginPath();
+    pCtx.moveTo(-2, 10);
+    pCtx.lineTo(10, -2);
+    pCtx.moveTo(2, 14);
+    pCtx.lineTo(14, 2);
+    pCtx.stroke();
+  }
+  return ctx.createPattern(pCanvas, 'repeat') || fgClr;
+}
+
+function getDashPattern(prstDash: string | null | undefined, lineWidth: number): number[] {
+  const w = Math.max(1.2, lineWidth);
+  switch ((prstDash || '').toLowerCase()) {
+    case 'dot':
+    case 'sysdot':
+      return [w, w * 1.8];
+    case 'dash':
+    case 'sysdash':
+      return [w * 4, w * 2.5];
+    case 'lgdash':
+      return [w * 7, w * 3];
+    case 'dashdot':
+    case 'sysdashdot':
+      return [w * 4, w * 2, w, w * 2];
+    case 'lgdashdot':
+      return [w * 7, w * 2.5, w, w * 2.5];
+    case 'lgdashdotdot':
+    case 'sysdashdotdot':
+      return [w * 7, w * 2, w, w * 2, w, w * 2];
+    default:
+      return [];
+  }
+}
+
+function drawConnectorMarker(
+  ctx: CanvasRenderingContext2D,
+  endEl: Element | null,
+  tipX: number,
+  tipY: number,
+  dirX: number,
+  dirY: number,
+  lineWidth: number,
+  strokeColor: string,
+): void {
+  if (!endEl) return;
+  const type = (endEl.getAttribute('type') || 'none').toLowerCase();
+  if (type === 'none') return;
+  const lenAttr = (endEl.getAttribute('len') || 'med').toLowerCase();
+  const wAttr = (endEl.getAttribute('w') || 'med').toLowerCase();
+  const lenMul = lenAttr === 'lg' ? 5.2 : lenAttr === 'sm' ? 2.8 : 4;
+  const wMul = wAttr === 'lg' ? 3.8 : wAttr === 'sm' ? 2 : 2.9;
+  const len = Math.max(7, lineWidth * lenMul);
+  const hw = Math.max(4, (lineWidth * wMul) / 2);
+  const norm = Math.hypot(dirX, dirY) || 1;
+  const ux = dirX / norm;
+  const uy = dirY / norm;
+  const px = -uy;
+  const py = ux;
+
+  ctx.save();
+  ctx.fillStyle = strokeColor;
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = Math.max(1.2, lineWidth * 0.9);
+  ctx.beginPath();
+  if (type === 'oval') {
+    ctx.ellipse(tipX - ux * (len * 0.45), tipY - uy * (len * 0.45), len * 0.45, hw * 0.85, Math.atan2(uy, ux), 0, Math.PI * 2);
+    ctx.fill();
+  } else if (type === 'diamond') {
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - ux * (len * 0.5) + px * hw, tipY - uy * (len * 0.5) + py * hw);
+    ctx.lineTo(tipX - ux * len, tipY - uy * len);
+    ctx.lineTo(tipX - ux * (len * 0.5) - px * hw, tipY - uy * (len * 0.5) - py * hw);
+    ctx.closePath();
+    ctx.fill();
+  } else if (type === 'arrow') {
+    ctx.moveTo(tipX - ux * len + px * hw, tipY - uy * len + py * hw);
+    ctx.lineTo(tipX, tipY);
+    ctx.lineTo(tipX - ux * len - px * hw, tipY - uy * len - py * hw);
+    ctx.stroke();
+  } else if (type === 'stealth') {
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - ux * len + px * hw, tipY - uy * len + py * hw);
+    ctx.lineTo(tipX - ux * (len * 0.72), tipY - uy * (len * 0.72));
+    ctx.lineTo(tipX - ux * len - px * hw, tipY - uy * len - py * hw);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    // triangle
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(tipX - ux * len + px * hw, tipY - uy * len + py * hw);
+    ctx.lineTo(tipX - ux * len - px * hw, tipY - uy * len - py * hw);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawImageWithSrcRect(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+  blipFill: Element | null,
+): void {
+  const natW = img.naturalWidth || img.width;
+  const natH = img.naturalHeight || img.height;
+  if (!natW || !natH || dw <= 0 || dh <= 0) return;
+
+  const alphaModFix = blipFill ? findFirstByLocalName(blipFill, 'alphaModFix') : null;
+  const amt = alphaModFix ? Number(alphaModFix.getAttribute('amt')) : NaN;
+  const prevAlpha = ctx.globalAlpha;
+  if (Number.isFinite(amt) && amt >= 0) {
+    ctx.globalAlpha = prevAlpha * Math.max(0, Math.min(1, amt / 100000));
+  }
+
+  // PowerPoint 2013 image color effects: grayscale & brightness/contrast
+  const prevFilter = ctx.filter;
+  const filters: string[] = [];
+  if (blipFill && findFirstByLocalName(blipFill, 'grayscl')) {
+    filters.push('grayscale(100%)');
+  }
+  const lumEl = blipFill ? findFirstByLocalName(blipFill, 'lum') : null;
+  if (lumEl) {
+    const bright = Number(lumEl.getAttribute('bright') ?? 0) / 100000;
+    const contrast = Number(lumEl.getAttribute('contrast') ?? 0) / 100000;
+    if (Number.isFinite(bright) && Math.abs(bright) > 0.01) {
+      filters.push(`brightness(${Math.max(0.1, Math.min(2.5, 1 + bright)).toFixed(2)})`);
+    }
+    if (Number.isFinite(contrast) && Math.abs(contrast) > 0.01) {
+      filters.push(`contrast(${Math.max(0.1, Math.min(2.5, 1 + contrast)).toFixed(2)})`);
+    }
+  }
+  const applyFilter = filters.length > 0 && 'filter' in ctx;
+  if (applyFilter) ctx.filter = filters.join(' ');
+
+  const restoreState = () => {
+    ctx.globalAlpha = prevAlpha;
+    if (applyFilter) ctx.filter = prevFilter;
+  };
+
+  const tile = blipFill ? findFirstDirectChild(blipFill, 'tile') : null;
+  if (tile) {
+    const sxTile = Number(tile.getAttribute('sx') ?? 100000) / 100000;
+    const syTile = Number(tile.getAttribute('sy') ?? 100000) / 100000;
+    const pat = ctx.createPattern(img, 'repeat');
+    if (pat) {
+      ctx.save();
+      ctx.translate(dx, dy);
+      if (sxTile > 0 && syTile > 0 && (Math.abs(sxTile - 1) > 0.01 || Math.abs(syTile - 1) > 0.01)) {
+        const m = new DOMMatrix().scale(sxTile, syTile);
+        pat.setTransform(m);
+      }
+      ctx.fillStyle = pat;
+      ctx.fillRect(0, 0, dw, dh);
+      ctx.restore();
+      restoreState();
+      return;
+    }
+  }
+
+  const srcRect = blipFill ? findFirstDirectChild(blipFill, 'srcRect') : null;
+  if (srcRect) {
+    const l = Number(srcRect.getAttribute('l') ?? 0) / 100000;
+    const t = Number(srcRect.getAttribute('t') ?? 0) / 100000;
+    const r = Number(srcRect.getAttribute('r') ?? 0) / 100000;
+    const b = Number(srcRect.getAttribute('b') ?? 0) / 100000;
+    if (Math.abs(l) > 0.001 || Math.abs(t) > 0.001 || Math.abs(r) > 0.001 || Math.abs(b) > 0.001) {
+      const srcWFrac = 1 - l - r;
+      const srcHFrac = 1 - t - b;
+      if (srcWFrac > 0.01 && srcHFrac > 0.01) {
+        const visL = Math.max(0, l);
+        const visT = Math.max(0, t);
+        const visR = Math.max(0, r);
+        const visB = Math.max(0, b);
+        const sx = visL * natW;
+        const sy = visT * natH;
+        const sw = Math.max(1, (1 - visL - visR) * natW);
+        const sh = Math.max(1, (1 - visT - visB) * natH);
+        const destX = dx + ((visL - l) / srcWFrac) * dw;
+        const destY = dy + ((visT - t) / srcHFrac) * dh;
+        const destW = ((1 - visL - visR) / srcWFrac) * dw;
+        const destH = ((1 - visT - visB) / srcHFrac) * dh;
+        ctx.drawImage(img, sx, sy, sw, sh, destX, destY, destW, destH);
+        restoreState();
+        return;
+      }
+    }
+  }
+
+  ctx.drawImage(img, dx, dy, dw, dh);
+  restoreState();
+}
+
+function getAdjustValues(geomEl: Element | null): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!geomEl) return out;
+  const avLst = findFirstDirectChild(geomEl, 'avLst');
+  if (!avLst) return out;
+  for (const gd of findDirectChildrenByLocalName(avLst, 'gd')) {
+    const name = gd.getAttribute('name');
+    const fmla = gd.getAttribute('fmla') || '';
+    const m = fmla.match(/val\s+(-?[\d.]+)/i);
+    if (name && m) {
+      const v = Number(m[1]);
+      if (Number.isFinite(v)) out[name] = v;
+    }
+  }
+  return out;
+}
+
+function traceCustomGeomPath(
+  ctx: CanvasRenderingContext2D,
+  custGeom: Element,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  emuW?: number,
+  emuH?: number,
+): boolean {
+  const pathLst = findFirstDirectChild(custGeom, 'pathLst');
+  if (!pathLst) return false;
+  const paths = findDirectChildrenByLocalName(pathLst, 'path');
+  if (paths.length === 0) return false;
+
+  // Evaluate simple gdLst values if needed
+  const vars: Record<string, number> = {
+    w: emuW || w,
+    h: emuH || h,
+    l: 0,
+    t: 0,
+    r: emuW || w,
+    b: emuH || h,
+    hc: (emuW || w) / 2,
+    vc: (emuH || h) / 2,
+    wd2: (emuW || w) / 2,
+    hd2: (emuH || h) / 2,
+    ss: Math.min(emuW || w, emuH || h),
+    ls: Math.max(emuW || w, emuH || h),
+  };
+  const evalCoord = (raw: string | null, axisLen: number, pathLen: number): number => {
+    if (!raw) return 0;
+    const n = Number(raw);
+    if (Number.isFinite(n)) return (n / Math.max(1, pathLen)) * axisLen;
+    if (raw in vars) return (vars[raw] / Math.max(1, pathLen)) * axisLen;
+    return 0;
+  };
+
+  ctx.beginPath();
+  let drewSomething = false;
+  for (const path of paths) {
+    const pwAttr = Number(path.getAttribute('w'));
+    const phAttr = Number(path.getAttribute('h'));
+    const pw = Number.isFinite(pwAttr) && pwAttr > 0 ? pwAttr : emuW || w || 1;
+    const ph = Number.isFinite(phAttr) && phAttr > 0 ? phAttr : emuH || h || 1;
+    let curX = x;
+    let curY = y;
+
+    for (const cmd of Array.from(path.children)) {
+      const tag = cmd.localName;
+      if (tag === 'moveTo') {
+        const pt = findFirstDirectChild(cmd, 'pt');
+        if (!pt) continue;
+        curX = x + evalCoord(pt.getAttribute('x'), w, pw);
+        curY = y + evalCoord(pt.getAttribute('y'), h, ph);
+        ctx.moveTo(curX, curY);
+        drewSomething = true;
+      } else if (tag === 'lnTo') {
+        const pt = findFirstDirectChild(cmd, 'pt');
+        if (!pt) continue;
+        curX = x + evalCoord(pt.getAttribute('x'), w, pw);
+        curY = y + evalCoord(pt.getAttribute('y'), h, ph);
+        ctx.lineTo(curX, curY);
+        drewSomething = true;
+      } else if (tag === 'cubicBezTo') {
+        const pts = findDirectChildrenByLocalName(cmd, 'pt');
+        if (pts.length >= 3) {
+          const x1 = x + evalCoord(pts[0].getAttribute('x'), w, pw);
+          const y1 = y + evalCoord(pts[0].getAttribute('y'), h, ph);
+          const x2 = x + evalCoord(pts[1].getAttribute('x'), w, pw);
+          const y2 = y + evalCoord(pts[1].getAttribute('y'), h, ph);
+          const x3 = x + evalCoord(pts[2].getAttribute('x'), w, pw);
+          const y3 = y + evalCoord(pts[2].getAttribute('y'), h, ph);
+          ctx.bezierCurveTo(x1, y1, x2, y2, x3, y3);
+          curX = x3;
+          curY = y3;
+          drewSomething = true;
+        }
+      } else if (tag === 'quadBezTo') {
+        const pts = findDirectChildrenByLocalName(cmd, 'pt');
+        if (pts.length >= 2) {
+          const x1 = x + evalCoord(pts[0].getAttribute('x'), w, pw);
+          const y1 = y + evalCoord(pts[0].getAttribute('y'), h, ph);
+          const x2 = x + evalCoord(pts[1].getAttribute('x'), w, pw);
+          const y2 = y + evalCoord(pts[1].getAttribute('y'), h, ph);
+          ctx.quadraticCurveTo(x1, y1, x2, y2);
+          curX = x2;
+          curY = y2;
+          drewSomething = true;
+        }
+      } else if (tag === 'arcTo') {
+        const rx = Math.max(0.5, evalCoord(cmd.getAttribute('wR'), w, pw));
+        const ry = Math.max(0.5, evalCoord(cmd.getAttribute('hR'), h, ph));
+        const stAng = ((Number(cmd.getAttribute('stAng') || 0) / 60000) * Math.PI) / 180;
+        const swAng = ((Number(cmd.getAttribute('swAng') || 0) / 60000) * Math.PI) / 180;
+        const cx = curX - rx * Math.cos(stAng);
+        const cy = curY - ry * Math.sin(stAng);
+        ctx.ellipse(cx, cy, rx, ry, 0, stAng, stAng + swAng, swAng < 0);
+        curX = cx + rx * Math.cos(stAng + swAng);
+        curY = cy + ry * Math.sin(stAng + swAng);
+        drewSomething = true;
+      } else if (tag === 'close') {
+        ctx.closePath();
+      }
+    }
+  }
+  return drewSomething;
+}
+
+function tracePresetShapePath(
+  ctx: CanvasRenderingContext2D,
+  prst: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  adj: Record<string, number>,
+): { evenOdd?: boolean; isOpenLine?: boolean } {
+  ctx.beginPath();
+  const ss = Math.min(w, h);
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const drawPolygon = (pts: Array<[number, number]>) => {
+    if (pts.length === 0) return;
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+  };
+  const drawRegularPoly = (sides: number, rotOffset = -Math.PI / 2) => {
+    const pts: Array<[number, number]> = [];
+    for (let i = 0; i < sides; i++) {
+      const a = rotOffset + (i * Math.PI * 2) / sides;
+      pts.push([cx + Math.cos(a) * (w / 2), cy + Math.sin(a) * (h / 2)]);
+    }
+    drawPolygon(pts);
+  };
+  const drawStar = (points: number, defaultRatio = 0.382) => {
+    const adjVal = adj.adj !== undefined ? Math.max(0.05, Math.min(0.95, adj.adj / 100000)) : defaultRatio;
+    const pts: Array<[number, number]> = [];
+    for (let i = 0; i < points * 2; i++) {
+      const a = -Math.PI / 2 + (i * Math.PI) / points;
+      const mul = i % 2 === 0 ? 1 : adjVal;
+      pts.push([cx + Math.cos(a) * (w / 2) * mul, cy + Math.sin(a) * (h / 2) * mul]);
+    }
+    drawPolygon(pts);
+  };
+
+  switch (prst) {
+    case 'ellipse':
+    case 'oval':
+    case 'flowChartConnector':
+      ctx.ellipse(cx, cy, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, 0, Math.PI * 2);
+      return {};
+    case 'roundRect': {
+      const frac = adj.adj !== undefined ? adj.adj / 100000 : 0.16667;
+      const r = Math.max(0, Math.min(ss * 0.5, ss * frac));
+      drawRoundedRectPath(ctx, x, y, w, h, r);
+      return {};
+    }
+    case 'round1Rect': {
+      const r = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj ?? 16667) / 100000)));
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h);
+      ctx.lineTo(x, y + h);
+      ctx.closePath();
+      return {};
+    }
+    case 'round2SameRect': {
+      const r1 = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj1 ?? 16667) / 100000)));
+      const r2 = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj2 ?? 0) / 100000)));
+      ctx.moveTo(x + r1, y);
+      ctx.lineTo(x + w - r1, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r1);
+      ctx.lineTo(x + w, y + h - r2);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r2, y + h);
+      ctx.lineTo(x + r2, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r2);
+      ctx.lineTo(x, y + r1);
+      ctx.quadraticCurveTo(x, y, x + r1, y);
+      ctx.closePath();
+      return {};
+    }
+    case 'round2DiagRect': {
+      const r1 = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj1 ?? 16667) / 100000)));
+      const r2 = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj2 ?? 0) / 100000)));
+      ctx.moveTo(x + r1, y);
+      ctx.lineTo(x + w - r2, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r2);
+      ctx.lineTo(x + w, y + h - r1);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r1, y + h);
+      ctx.lineTo(x + r2, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r2);
+      ctx.lineTo(x, y + r1);
+      ctx.quadraticCurveTo(x, y, x + r1, y);
+      ctx.closePath();
+      return {};
+    }
+    case 'snip1Rect': {
+      const s = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj ?? 16667) / 100000)));
+      drawPolygon([[x, y], [x + w - s, y], [x + w, y + s], [x + w, y + h], [x, y + h]]);
+      return {};
+    }
+    case 'snip2SameRect': {
+      const s1 = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj1 ?? 16667) / 100000)));
+      const s2 = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj2 ?? 0) / 100000)));
+      drawPolygon([
+        [x + s1, y], [x + w - s1, y], [x + w, y + s1],
+        [x + w, y + h - s2], [x + w - s2, y + h], [x + s2, y + h],
+        [x, y + h - s2], [x, y + s1],
+      ]);
+      return {};
+    }
+    case 'snip2DiagRect': {
+      const s1 = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj1 ?? 0) / 100000)));
+      const s2 = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj2 ?? 16667) / 100000)));
+      drawPolygon([
+        [x + s1, y], [x + w - s2, y], [x + w, y + s2],
+        [x + w, y + h - s1], [x + w - s1, y + h], [x + s2, y + h],
+        [x, y + h - s2], [x, y + s1],
+      ]);
+      return {};
+    }
+    case 'snipRoundRect': {
+      const r = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj1 ?? 16667) / 100000)));
+      const s = Math.max(0, Math.min(ss * 0.5, ss * ((adj.adj2 ?? 16667) / 100000)));
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - s, y);
+      ctx.lineTo(x + w, y + s);
+      ctx.lineTo(x + w, y + h);
+      ctx.lineTo(x, y + h);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+      return {};
+    }
+    case 'triangle':
+    case 'isoscelesTriangle': {
+      const apex = x + w * Math.max(0, Math.min(1, (adj.adj ?? 50000) / 100000));
+      drawPolygon([[apex, y], [x + w, y + h], [x, y + h]]);
+      return {};
+    }
+    case 'rtTriangle':
+      drawPolygon([[x, y], [x + w, y + h], [x, y + h]]);
+      return {};
+    case 'diamond':
+    case 'flowChartDecision':
+      drawPolygon([[cx, y], [x + w, cy], [cx, y + h], [x, cy]]);
+      return {};
+    case 'parallelogram': {
+      const d = Math.min(w * 0.5, ss * ((adj.adj ?? 25000) / 100000));
+      drawPolygon([[x + d, y], [x + w, y], [x + w - d, y + h], [x, y + h]]);
+      return {};
+    }
+    case 'trapezoid': {
+      const d = Math.min(w * 0.45, ss * ((adj.adj ?? 25000) / 100000));
+      drawPolygon([[x + d, y], [x + w - d, y], [x + w, y + h], [x, y + h]]);
+      return {};
+    }
+    case 'pentagon':
+      drawRegularPoly(5);
+      return {};
+    case 'homePlate': {
+      const head = Math.min(w * 0.6, ss * ((adj.adj ?? 50000) / 100000));
+      drawPolygon([[x, y], [x + w - head, y], [x + w, cy], [x + w - head, y + h], [x, y + h]]);
+      return {};
+    }
+    case 'chevron': {
+      const head = Math.min(w * 0.5, ss * ((adj.adj ?? 50000) / 100000));
+      drawPolygon([[x, y], [x + w - head, y], [x + w, cy], [x + w - head, y + h], [x, y + h], [x + head, cy]]);
+      return {};
+    }
+    case 'hexagon':
+    case 'flowChartPreparation': {
+      const d = Math.min(w * 0.45, ss * ((adj.adj ?? 25000) / 100000));
+      drawPolygon([[x + d, y], [x + w - d, y], [x + w, cy], [x + w - d, y + h], [x + d, y + h], [x, cy]]);
+      return {};
+    }
+    case 'heptagon':
+      drawRegularPoly(7);
+      return {};
+    case 'octagon': {
+      const d = ss * ((adj.adj ?? 29289) / 100000);
+      drawPolygon([
+        [x + d, y], [x + w - d, y], [x + w, y + d], [x + w, y + h - d],
+        [x + w - d, y + h], [x + d, y + h], [x, y + h - d], [x, y + d],
+      ]);
+      return {};
+    }
+    case 'decagon':
+      drawRegularPoly(10);
+      return {};
+    case 'dodecagon':
+      drawRegularPoly(12);
+      return {};
+    case 'rightArrow': {
+      const shaft = h * Math.max(0.1, Math.min(0.95, (adj.adj1 ?? 50000) / 100000));
+      const head = Math.min(w * 0.85, ss * ((adj.adj2 ?? 50000) / 100000));
+      const headX = x + w - head;
+      drawPolygon([
+        [x, cy - shaft / 2], [headX, cy - shaft / 2], [headX, y],
+        [x + w, cy], [headX, y + h], [headX, cy + shaft / 2], [x, cy + shaft / 2],
+      ]);
+      return {};
+    }
+    case 'leftArrow': {
+      const shaft = h * Math.max(0.1, Math.min(0.95, (adj.adj1 ?? 50000) / 100000));
+      const head = Math.min(w * 0.85, ss * ((adj.adj2 ?? 50000) / 100000));
+      const headX = x + head;
+      drawPolygon([
+        [x, cy], [headX, y], [headX, cy - shaft / 2],
+        [x + w, cy - shaft / 2], [x + w, cy + shaft / 2], [headX, cy + shaft / 2], [headX, y + h],
+      ]);
+      return {};
+    }
+    case 'upArrow': {
+      const shaft = w * Math.max(0.1, Math.min(0.95, (adj.adj1 ?? 50000) / 100000));
+      const head = Math.min(h * 0.85, ss * ((adj.adj2 ?? 50000) / 100000));
+      const headY = y + head;
+      drawPolygon([
+        [cx, y], [x + w, headY], [cx + shaft / 2, headY],
+        [cx + shaft / 2, y + h], [cx - shaft / 2, y + h], [cx - shaft / 2, headY], [x, headY],
+      ]);
+      return {};
+    }
+    case 'downArrow': {
+      const shaft = w * Math.max(0.1, Math.min(0.95, (adj.adj1 ?? 50000) / 100000));
+      const head = Math.min(h * 0.85, ss * ((adj.adj2 ?? 50000) / 100000));
+      const headY = y + h - head;
+      drawPolygon([
+        [cx - shaft / 2, y], [cx + shaft / 2, y], [cx + shaft / 2, headY],
+        [x + w, headY], [cx, y + h], [x, headY], [cx - shaft / 2, headY],
+      ]);
+      return {};
+    }
+    case 'leftRightArrow': {
+      const shaft = h * Math.max(0.1, Math.min(0.95, (adj.adj1 ?? 50000) / 100000));
+      const head = Math.min(w * 0.45, ss * ((adj.adj2 ?? 50000) / 100000));
+      drawPolygon([
+        [x, cy], [x + head, y], [x + head, cy - shaft / 2],
+        [x + w - head, cy - shaft / 2], [x + w - head, y], [x + w, cy],
+        [x + w - head, y + h], [x + w - head, cy + shaft / 2],
+        [x + head, cy + shaft / 2], [x + head, y + h],
+      ]);
+      return {};
+    }
+    case 'upDownArrow': {
+      const shaft = w * Math.max(0.1, Math.min(0.95, (adj.adj1 ?? 50000) / 100000));
+      const head = Math.min(h * 0.45, ss * ((adj.adj2 ?? 50000) / 100000));
+      drawPolygon([
+        [cx, y], [x + w, y + head], [cx + shaft / 2, y + head],
+        [cx + shaft / 2, y + h - head], [x + w, y + h - head], [cx, y + h],
+        [x, y + h - head], [cx - shaft / 2, y + h - head],
+        [cx - shaft / 2, y + head], [x, y + head],
+      ]);
+      return {};
+    }
+    case 'notchedRightArrow': {
+      const shaft = h * Math.max(0.1, Math.min(0.95, (adj.adj1 ?? 50000) / 100000));
+      const head = Math.min(w * 0.85, ss * ((adj.adj2 ?? 50000) / 100000));
+      const headX = x + w - head;
+      drawPolygon([
+        [x, cy - shaft / 2], [headX, cy - shaft / 2], [headX, y],
+        [x + w, cy], [headX, y + h], [headX, cy + shaft / 2],
+        [x, cy + shaft / 2], [x + head * 0.35, cy],
+      ]);
+      return {};
+    }
+    case 'plus':
+    case 'mathPlus': {
+      const t = ss * Math.max(0.08, Math.min(0.45, (adj.adj ?? 25000) / 100000));
+      drawPolygon([
+        [cx - t, y], [cx + t, y], [cx + t, cy - t],
+        [x + w, cy - t], [x + w, cy + t], [cx + t, cy + t],
+        [cx + t, y + h], [cx - t, y + h], [cx - t, cy + t],
+        [x, cy + t], [x, cy - t], [cx - t, cy - t],
+      ]);
+      return {};
+    }
+    case 'mathMinus':
+      ctx.rect(x, cy - h * 0.14, w, h * 0.28);
+      return {};
+    case 'star4':
+      drawStar(4, 0.18);
+      return {};
+    case 'star5':
+      drawStar(5, 0.382);
+      return {};
+    case 'star6':
+      drawStar(6, 0.5);
+      return {};
+    case 'star7':
+      drawStar(7, 0.52);
+      return {};
+    case 'star8':
+      drawStar(8, 0.55);
+      return {};
+    case 'star10':
+      drawStar(10, 0.6);
+      return {};
+    case 'star12':
+      drawStar(12, 0.65);
+      return {};
+    case 'donut': {
+      const innerFrac = Math.max(0.05, Math.min(0.95, 1 - 2 * ((adj.adj ?? 25000) / 100000)));
+      ctx.ellipse(cx, cy, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, 0, Math.PI * 2);
+      ctx.moveTo(cx + (w / 2) * innerFrac, cy);
+      ctx.ellipse(cx, cy, Math.max(0.5, (w / 2) * innerFrac), Math.max(0.5, (h / 2) * innerFrac), 0, 0, Math.PI * 2, true);
+      return { evenOdd: true };
+    }
+    case 'frame': {
+      const t = Math.max(2, ss * ((adj.adj1 ?? 12500) / 100000));
+      ctx.rect(x, y, w, h);
+      if (w > t * 2 && h > t * 2) {
+        ctx.rect(x + t, y + t, w - t * 2, h - t * 2);
+      }
+      return { evenOdd: true };
+    }
+    case 'halfFrame': {
+      const t1 = Math.max(2, h * ((adj.adj1 ?? 20000) / 100000));
+      const t2 = Math.max(2, w * ((adj.adj2 ?? 20000) / 100000));
+      drawPolygon([[x, y], [x + w, y], [x + w - t2, y + t1], [x + t2, y + t1], [x + t2, y + h - t1], [x, y + h]]);
+      return {};
+    }
+    case 'corner': {
+      const t1 = Math.max(2, h * ((adj.adj1 ?? 20000) / 100000));
+      const t2 = Math.max(2, w * ((adj.adj2 ?? 20000) / 100000));
+      drawPolygon([[x, y], [x + t2, y], [x + t2, y + h - t1], [x + w, y + h - t1], [x + w, y + h], [x, y + h]]);
+      return {};
+    }
+    case 'foldedCorner': {
+      const f = Math.max(4, ss * ((adj.adj ?? 16667) / 100000));
+      drawPolygon([[x, y], [x + w, y], [x + w, y + h - f], [x + w - f, y + h], [x, y + h]]);
+      return {};
+    }
+    case 'teardrop': {
+      const rx = w / 2;
+      const ry = h / 2;
+      ctx.moveTo(cx, y);
+      ctx.lineTo(x + w, y);
+      ctx.lineTo(x + w, cy);
+      ctx.bezierCurveTo(x + w, y + h * 0.78, x + w * 0.78, y + h, cx, y + h);
+      ctx.bezierCurveTo(x + w * 0.22, y + h, x, y + h * 0.78, x, cy);
+      ctx.bezierCurveTo(x, y + ry * 0.45, x + rx * 0.45, y, cx, y);
+      ctx.closePath();
+      return {};
+    }
+    case 'heart': {
+      ctx.moveTo(cx, y + h);
+      ctx.bezierCurveTo(x + w * 0.08, y + h * 0.68, x, y + h * 0.42, x, y + h * 0.27);
+      ctx.bezierCurveTo(x, y + h * 0.08, x + w * 0.16, y, x + w * 0.28, y);
+      ctx.bezierCurveTo(x + w * 0.4, y, x + w * 0.47, y + h * 0.08, cx, y + h * 0.2);
+      ctx.bezierCurveTo(x + w * 0.53, y + h * 0.08, x + w * 0.6, y, x + w * 0.72, y);
+      ctx.bezierCurveTo(x + w * 0.84, y, x + w, y + h * 0.08, x + w, y + h * 0.27);
+      ctx.bezierCurveTo(x + w, y + h * 0.42, x + w * 0.92, y + h * 0.68, cx, y + h);
+      ctx.closePath();
+      return {};
+    }
+    case 'cloud': {
+      ctx.moveTo(x + w * 0.24, y + h * 0.82);
+      ctx.bezierCurveTo(x + w * 0.04, y + h * 0.82, x, y + h * 0.56, x + w * 0.14, y + h * 0.46);
+      ctx.bezierCurveTo(x + w * 0.12, y + h * 0.22, x + w * 0.32, y + h * 0.08, x + w * 0.48, y + h * 0.18);
+      ctx.bezierCurveTo(x + w * 0.6, y + h * 0.02, x + w * 0.84, y + h * 0.12, x + w * 0.84, y + h * 0.34);
+      ctx.bezierCurveTo(x + w, y + h * 0.38, x + w, y + h * 0.72, x + w * 0.82, y + h * 0.8);
+      ctx.bezierCurveTo(x + w * 0.72, y + h * 0.92, x + w * 0.42, y + h * 0.94, x + w * 0.24, y + h * 0.82);
+      ctx.closePath();
+      return {};
+    }
+    case 'pie': {
+      const a1 = ((adj.adj1 ?? 0) / 60000) * (Math.PI / 180);
+      const a2 = ((adj.adj2 ?? 16200000) / 60000) * (Math.PI / 180);
+      ctx.moveTo(cx, cy);
+      ctx.ellipse(cx, cy, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, a1, a2);
+      ctx.closePath();
+      return {};
+    }
+    case 'arc': {
+      const a1 = ((adj.adj1 ?? 16200000) / 60000) * (Math.PI / 180);
+      const a2 = ((adj.adj2 ?? 0) / 60000) * (Math.PI / 180);
+      ctx.ellipse(cx, cy, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, a1, a2);
+      return { isOpenLine: true };
+    }
+    case 'chord': {
+      const a1 = ((adj.adj1 ?? 2700000) / 60000) * (Math.PI / 180);
+      const a2 = ((adj.adj2 ?? 16200000) / 60000) * (Math.PI / 180);
+      ctx.ellipse(cx, cy, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, a1, a2);
+      ctx.closePath();
+      return {};
+    }
+    case 'wedgeRectCallout':
+    case 'wedgeRoundRectCallout': {
+      const r = prst === 'wedgeRoundRectCallout' ? Math.min(ss * 0.16, 18) : 0;
+      const bodyH = h * 0.8;
+      if (r > 0) drawRoundedRectPath(ctx, x, y, w, bodyH, r);
+      else ctx.rect(x, y, w, bodyH);
+      return {};
+    }
+    case 'line':
+    case 'straightConnector1': {
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + w, y + h);
+      return { isOpenLine: true };
+    }
+    case 'bentConnector2': {
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + w, y);
+      ctx.lineTo(x + w, y + h);
+      return { isOpenLine: true };
+    }
+    case 'bentConnector3': {
+      const midX = x + w * ((adj.adj1 ?? 50000) / 100000);
+      ctx.moveTo(x, y);
+      ctx.lineTo(midX, y);
+      ctx.lineTo(midX, y + h);
+      ctx.lineTo(x + w, y + h);
+      return { isOpenLine: true };
+    }
+    case 'curvedConnector2': {
+      ctx.moveTo(x, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + h);
+      return { isOpenLine: true };
+    }
+    case 'curvedConnector3': {
+      const midX = x + w * 0.5;
+      ctx.moveTo(x, y);
+      ctx.bezierCurveTo(midX, y, midX, y + h, x + w, y + h);
+      return { isOpenLine: true };
+    }
+    case 'leftBracket': {
+      const br = Math.min(w, h * 0.12);
+      ctx.moveTo(x + w, y);
+      ctx.quadraticCurveTo(x, y, x, y + br);
+      ctx.lineTo(x, y + h - br);
+      ctx.quadraticCurveTo(x, y + h, x + w, y + h);
+      return { isOpenLine: true };
+    }
+    case 'rightBracket': {
+      const br = Math.min(w, h * 0.12);
+      ctx.moveTo(x, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + br);
+      ctx.lineTo(x + w, y + h - br);
+      ctx.quadraticCurveTo(x + w, y + h, x, y + h);
+      return { isOpenLine: true };
+    }
+    case 'rect':
+    default:
+      ctx.rect(x, y, w, h);
+      return {};
+  }
+}
+
 function unwrapSpTreeChildren(container: Element): Element[] {
+  const renderableTags = new Set(['sp', 'pic', 'grpSp', 'cxnSp', 'graphicFrame', 'AlternateContent']);
   const result: Element[] = [];
   for (const child of Array.from(container.children)) {
     if (child.localName === 'AlternateContent') {
       const choice = findDirectChildrenByLocalName(child, 'Choice')[0];
       const fallback = findDirectChildrenByLocalName(child, 'Fallback')[0];
-      const picked = choice || fallback;
+      const choiceHasRenderable =
+        choice && Array.from(choice.children).some((el) => renderableTags.has(el.localName));
+      const picked = choiceHasRenderable ? choice : fallback || choice;
       if (picked) {
         result.push(...unwrapSpTreeChildren(picked));
       }
@@ -782,6 +1767,379 @@ function unwrapSpTreeChildren(container: Element): Element[] {
 interface ParsedSlideLayer {
   doc: Document;
   rels: ParsedRels;
+}
+
+interface PlaceholderInfo {
+  node: Element;
+  type: string;
+  idx: string;
+}
+
+interface GroupTransform {
+  // Affine 2D transform maps local (x, y) -> (a*x + c*y + e, b*x + d*y + f)
+  tx: number;
+  ty: number;
+  sx: number;
+  sy: number;
+  rotDeg: number;
+  flipH: boolean;
+  flipV: boolean;
+}
+
+interface TextRunStyle {
+  fontPt: number;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  color: string;
+  fontFamily: string;
+  highlight?: string | null;
+  baseline?: number; // pct * 1000 (e.g. 30000 = superscript)
+}
+
+interface StyledTextSegment {
+  text: string;
+  style: TextRunStyle;
+  isBreak?: boolean;
+}
+
+function parseAutoNumLabel(type: string, index: number): string {
+  const t = (type || '').toLowerCase();
+  const n = index + 1;
+  if (t.includes('alphalc')) return `${String.fromCharCode(97 + (index % 26))}. `;
+  if (t.includes('alphauc')) return `${String.fromCharCode(65 + (index % 26))}. `;
+  if (t.includes('romanlc') || t.includes('romanuc')) {
+    const map: Array<[number, string]> = [[10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']];
+    let rem = n;
+    let str = '';
+    for (const [v, s] of map) {
+      while (rem >= v) { str += s; rem -= v; }
+    }
+    return `${t.includes('lc') ? str.toLowerCase() : str}. `;
+  }
+  if (t.includes('parenr')) return `${n}) `;
+  if (t.includes('paren')) return `(${n}) `;
+  return `${n}. `;
+}
+
+function getDirectPlaceholderInfo(node: Element): { type: string; idx: string } | null {
+  const nv =
+    findFirstDirectChild(node, 'nvSpPr') ||
+    findFirstDirectChild(node, 'nvPicPr') ||
+    findFirstDirectChild(node, 'nvGraphicFramePr');
+  if (!nv) return null;
+  const nvPr = findFirstDirectChild(nv, 'nvPr');
+  const ph = findFirstDirectChild(nvPr, 'ph');
+  if (!ph) return null;
+  return {
+    type: ph.getAttribute('type') || '',
+    idx: ph.getAttribute('idx') || '',
+  };
+}
+
+function isShapeHidden(node: Element): boolean {
+  const nv =
+    findFirstDirectChild(node, 'nvSpPr') ||
+    findFirstDirectChild(node, 'nvPicPr') ||
+    findFirstDirectChild(node, 'nvGrpSpPr') ||
+    findFirstDirectChild(node, 'nvCxnSpPr') ||
+    findFirstDirectChild(node, 'nvGraphicFramePr');
+  const cNvPr = findFirstDirectChild(nv, 'cNvPr');
+  return cNvPr?.getAttribute('hidden') === '1';
+}
+
+function collectPlaceholders(layer: ParsedSlideLayer | null): PlaceholderInfo[] {
+  if (!layer) return [];
+  const spTree = findFirstByLocalName(layer.doc, 'spTree');
+  if (!spTree) return [];
+  const out: PlaceholderInfo[] = [];
+  const walk = (container: Element) => {
+    for (const child of unwrapSpTreeChildren(container)) {
+      if (child.localName === 'grpSp') {
+        walk(child);
+        continue;
+      }
+      const ph = getDirectPlaceholderInfo(child);
+      if (ph) {
+        out.push({ node: child, type: ph.type, idx: ph.idx });
+      }
+    }
+  };
+  walk(spTree);
+  return out;
+}
+
+function findMatchingPlaceholder(list: PlaceholderInfo[], type: string, idx: string): Element | null {
+  if (idx) {
+    const exactBoth = list.find((p) => p.idx === idx && (type ? p.type === type : true));
+    if (exactBoth) return exactBoth.node;
+    const byIdx = list.find((p) => p.idx === idx);
+    if (byIdx) return byIdx.node;
+  }
+  if (type) {
+    const byType = list.find((p) => p.type === type);
+    if (byType) return byType.node;
+    // Common PowerPoint equivalences
+    if (type === 'ctrTitle') {
+      const alt = list.find((p) => p.type === 'title');
+      if (alt) return alt.node;
+    } else if (type === 'subTitle' || type === 'obj') {
+      const alt = list.find((p) => p.type === 'body' || (type === 'obj' && p.type === ''));
+      if (alt) return alt.node;
+    }
+  }
+  return null;
+}
+
+function renderEmbeddedChartOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  chartDoc: Document,
+  box: { x: number; y: number; w: number; h: number },
+  theme: ParsedThemeData,
+  clrMap: Record<string, string>,
+  slideBgColor: string,
+): boolean {
+  const plotArea = findFirstByLocalName(chartDoc, 'plotArea');
+  if (!plotArea) return false;
+
+  const barChart = findFirstByLocalName(plotArea, 'barChart') || findFirstByLocalName(plotArea, 'bar3DChart');
+  const lineChart = findFirstByLocalName(plotArea, 'lineChart') || findFirstByLocalName(plotArea, 'line3DChart');
+  const areaChart = findFirstByLocalName(plotArea, 'areaChart') || findFirstByLocalName(plotArea, 'area3DChart');
+  const pieChart = findFirstByLocalName(plotArea, 'pieChart') || findFirstByLocalName(plotArea, 'pie3DChart');
+  const doughnutChart = findFirstByLocalName(plotArea, 'doughnutChart');
+
+  const chartEl = barChart || lineChart || areaChart || pieChart || doughnutChart;
+  if (!chartEl) return false;
+
+  const serEls = findDirectChildrenByLocalName(chartEl, 'ser');
+  if (serEls.length === 0) return false;
+
+  const palette = [
+    theme.colors.accent1,
+    theme.colors.accent2,
+    theme.colors.accent3,
+    theme.colors.accent4,
+    theme.colors.accent5,
+    theme.colors.accent6,
+  ];
+
+  interface ChartSeries {
+    name: string;
+    color: string;
+    values: number[];
+    labels: string[];
+  }
+
+  const seriesList: ChartSeries[] = [];
+  let maxCats = 0;
+
+  for (let i = 0; i < serEls.length; i++) {
+    const ser = serEls[i];
+    const txEl = findFirstDirectChild(ser, 'tx');
+    const name = (txEl ? findFirstByLocalName(txEl, 'v')?.textContent : '')?.trim() || `Seri ${i + 1}`;
+    const spPr = findFirstDirectChild(ser, 'spPr');
+    const solidFill = findFirstDirectChild(spPr, 'solidFill');
+    const color =
+      resolveColorNode(solidFill, theme.colors, clrMap, null) ||
+      palette[i % palette.length] ||
+      '#0E72ED';
+
+    const valContainer = findFirstDirectChild(ser, 'val');
+    const valPts = valContainer ? Array.from(valContainer.getElementsByTagName('*')).filter((el) => el.localName === 'pt') : [];
+    valPts.sort((a, b) => Number(a.getAttribute('idx') || 0) - Number(b.getAttribute('idx') || 0));
+    const values = valPts.map((pt) => {
+      const v = Number(findFirstByLocalName(pt, 'v')?.textContent || 0);
+      return Number.isFinite(v) ? v : 0;
+    });
+
+    const catContainer = findFirstDirectChild(ser, 'cat');
+    const catPts = catContainer ? Array.from(catContainer.getElementsByTagName('*')).filter((el) => el.localName === 'pt') : [];
+    catPts.sort((a, b) => Number(a.getAttribute('idx') || 0) - Number(b.getAttribute('idx') || 0));
+    const labels = catPts.map((pt) => (findFirstByLocalName(pt, 'v')?.textContent || '').trim());
+
+    maxCats = Math.max(maxCats, values.length, labels.length);
+    if (values.length > 0) {
+      seriesList.push({ name, color, values, labels });
+    }
+  }
+
+  if (seriesList.length === 0 || maxCats === 0) return false;
+
+  const isDarkBg = isDarkHex(slideBgColor);
+  const textCol = isDarkBg ? '#F1F5F9' : '#0F172A';
+  const gridCol = isDarkBg ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.12)';
+
+  const titleEl = findFirstByLocalName(chartDoc, 'title');
+  const chartTitle = titleEl ? (Array.from(titleEl.getElementsByTagName('*')).filter((e) => e.localName === 't').map((e) => e.textContent || '').join(' ').trim()) : '';
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(box.x, box.y, box.w, box.h);
+  ctx.clip();
+
+  let topPad = box.y + 14;
+  if (chartTitle) {
+    ctx.fillStyle = textCol;
+    ctx.font = `700 ${Math.max(12, Math.min(20, Math.round(box.h * 0.055)))}px ${resolveFontFamily('+mj-lt', theme)}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(chartTitle, box.x + box.w / 2, topPad);
+    topPad += Math.max(22, box.h * 0.09);
+  }
+
+  const labels = seriesList[0].labels.length > 0
+    ? seriesList[0].labels
+    : Array.from({ length: maxCats }, (_, idx) => `${idx + 1}`);
+
+  if (pieChart || doughnutChart) {
+    const vals = seriesList[0].values.map((v) => Math.max(0, v));
+    const sum = vals.reduce((a, b) => a + b, 0) || 1;
+    const legendW = box.w > 260 ? Math.min(180, box.w * 0.34) : 0;
+    const pieAvailW = box.w - legendW - 24;
+    const pieAvailH = box.h - (topPad - box.y) - 18;
+    const r = Math.max(20, Math.min(pieAvailW, pieAvailH) * 0.44);
+    const pcx = box.x + 12 + pieAvailW / 2;
+    const pcy = topPad + pieAvailH / 2;
+
+    let ang = -Math.PI / 2;
+    for (let i = 0; i < vals.length; i++) {
+      const sliceAng = (vals[i] / sum) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(pcx, pcy);
+      ctx.arc(pcx, pcy, r, ang, ang + sliceAng);
+      ctx.closePath();
+      ctx.fillStyle = palette[i % palette.length] || '#0E72ED';
+      ctx.fill();
+      ctx.strokeStyle = slideBgColor;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ang += sliceAng;
+    }
+
+    if (doughnutChart) {
+      ctx.beginPath();
+      ctx.arc(pcx, pcy, r * 0.52, 0, Math.PI * 2);
+      ctx.fillStyle = slideBgColor;
+      ctx.fill();
+    }
+
+    if (legendW > 0) {
+      ctx.font = `500 12px ${resolveFontFamily('+mn-lt', theme)}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      let ly = topPad + 10;
+      for (let i = 0; i < Math.min(vals.length, 10); i++) {
+        ctx.fillStyle = palette[i % palette.length] || '#0E72ED';
+        ctx.fillRect(box.x + box.w - legendW + 6, ly - 5, 10, 10);
+        ctx.fillStyle = textCol;
+        const pct = Math.round((vals[i] / sum) * 100);
+        const lbl = `${labels[i] || `Item ${i + 1}`} (${pct}%)`;
+        ctx.fillText(lbl.slice(0, 22), box.x + box.w - legendW + 22, ly);
+        ly += 20;
+      }
+    }
+    ctx.restore();
+    return true;
+  }
+
+  // Bar / Column / Line / Area charts
+  const padL = Math.max(38, box.w * 0.08);
+  const padR = 18;
+  const padB = Math.max(34, box.h * 0.12);
+  const chartX = box.x + padL;
+  const chartY = topPad + 8;
+  const chartW = Math.max(40, box.w - padL - padR);
+  const chartH = Math.max(40, box.h - (chartY - box.y) - padB);
+
+  const allVals = seriesList.flatMap((s) => s.values);
+  const minVal = Math.min(0, ...allVals);
+  const maxVal = Math.max(1, ...allVals) * 1.08;
+  const range = Math.max(1e-6, maxVal - minVal);
+  const valToY = (v: number) => chartY + chartH - ((v - minVal) / range) * chartH;
+
+  // Grid lines & Y ticks
+  ctx.strokeStyle = gridCol;
+  ctx.lineWidth = 1;
+  ctx.fillStyle = isDarkBg ? '#CBD5E1' : '#475569';
+  ctx.font = `400 10px ${resolveFontFamily('+mn-lt', theme)}`;
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (let g = 0; g <= 4; g++) {
+    const v = minVal + (range * g) / 4;
+    const gy = valToY(v);
+    ctx.beginPath();
+    ctx.moveTo(chartX, gy);
+    ctx.lineTo(chartX + chartW, gy);
+    ctx.stroke();
+    const labelStr = Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v * 10) / 10}`;
+    ctx.fillText(labelStr, chartX - 6, gy);
+  }
+
+  const slotW = chartW / maxCats;
+  const barDir = barChart ? (findFirstDirectChild(barChart, 'barDir')?.getAttribute('val') || 'col') : 'col';
+
+  if (barChart && barDir !== 'bar') {
+    const groupW = slotW * 0.72;
+    const bw = Math.max(3, groupW / seriesList.length);
+    const y0 = valToY(0);
+    for (let c = 0; c < maxCats; c++) {
+      const gx = chartX + c * slotW + (slotW - groupW) / 2;
+      for (let s = 0; s < seriesList.length; s++) {
+        const val = seriesList[s].values[c] ?? 0;
+        const yv = valToY(val);
+        ctx.fillStyle = seriesList[s].color;
+        ctx.fillRect(gx + s * bw, Math.min(yv, y0), Math.max(2, bw - 1), Math.max(1, Math.abs(y0 - yv)));
+      }
+    }
+  } else {
+    // Line / Area (also fallback for horizontal bar)
+    for (let s = 0; s < seriesList.length; s++) {
+      const ser = seriesList[s];
+      ctx.beginPath();
+      for (let c = 0; c < ser.values.length; c++) {
+        const px = chartX + (c + 0.5) * slotW;
+        const py = valToY(ser.values[c]);
+        if (c === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      if (areaChart) {
+        ctx.save();
+        ctx.lineTo(chartX + (ser.values.length - 0.5) * slotW, valToY(0));
+        ctx.lineTo(chartX + 0.5 * slotW, valToY(0));
+        ctx.closePath();
+        ctx.globalAlpha = 0.25;
+        ctx.fillStyle = ser.color;
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.strokeStyle = ser.color;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      ctx.fillStyle = ser.color;
+      for (let c = 0; c < ser.values.length; c++) {
+        const px = chartX + (c + 0.5) * slotW;
+        const py = valToY(ser.values[c]);
+        ctx.beginPath();
+        ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // X labels
+  ctx.fillStyle = textCol;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.font = `400 10px ${resolveFontFamily('+mn-lt', theme)}`;
+  for (let c = 0; c < Math.min(maxCats, labels.length); c++) {
+    const px = chartX + (c + 0.5) * slotW;
+    ctx.fillText((labels[c] || '').slice(0, 12), px, chartY + chartH + 6);
+  }
+
+  ctx.restore();
+  return true;
 }
 
 async function parsePptxToPages(
@@ -805,33 +2163,63 @@ async function parsePptxToPages(
     accent4: '#EAB308',
     accent5: '#06B6D4',
     accent6: '#8B5CF6',
+    hlink: '#2563EB',
+    folHlink: '#7C3AED',
   };
 
-  const readThemeColors = async (themePath: string): Promise<Record<string, string>> => {
-    const colors = { ...defaultThemeColors };
+  const readThemeData = async (themePath: string): Promise<ParsedThemeData> => {
+    const parts = themePath.split('/');
+    const fileName = parts.pop() || 'theme1.xml';
+    const folder = parts.join('/');
+    const themeRels = await parseZipRels(zip, xmlParser, `${folder}/_rels/${fileName}.rels`, folder);
+    const data: ParsedThemeData = {
+      colors: { ...defaultThemeColors },
+      majorFont: '',
+      minorFont: '',
+      fillStyleLst: [],
+      bgFillStyleLst: [],
+      lnStyleLst: [],
+      rels: themeRels,
+    };
     const themeFile = findZipEntry(zip, themePath);
-    if (!themeFile) return colors;
+    if (!themeFile) return data;
     try {
       const themeDoc = xmlParser.parseFromString(await themeFile.async('text'), 'application/xml');
       const clrScheme = findFirstByLocalName(themeDoc, 'clrScheme');
       if (clrScheme) {
         for (const child of Array.from(clrScheme.children)) {
-          const srgb = findFirstByLocalName(child, 'srgbClr');
-          const sys = findFirstByLocalName(child, 'sysClr');
+          const srgb = findFirstDirectChild(child, 'srgbClr') || findFirstByLocalName(child, 'srgbClr');
+          const sys = findFirstDirectChild(child, 'sysClr') || findFirstByLocalName(child, 'sysClr');
           if (srgb) {
-            colors[child.localName] = parseHexColor(srgb.getAttribute('val'), colors[child.localName] || '#0F172A');
+            data.colors[child.localName] = parseHexColor(srgb.getAttribute('val'), data.colors[child.localName] || '#0F172A');
           } else if (sys) {
-            colors[child.localName] = parseHexColor(sys.getAttribute('lastClr'), colors[child.localName] || '#0F172A');
+            data.colors[child.localName] = parseHexColor(sys.getAttribute('lastClr'), data.colors[child.localName] || '#0F172A');
           }
         }
+      }
+      const fontScheme = findFirstByLocalName(themeDoc, 'fontScheme');
+      if (fontScheme) {
+        const major = findFirstDirectChild(fontScheme, 'majorFont');
+        const minor = findFirstDirectChild(fontScheme, 'minorFont');
+        data.majorFont = findFirstDirectChild(major, 'latin')?.getAttribute('typeface') || '';
+        data.minorFont = findFirstDirectChild(minor, 'latin')?.getAttribute('typeface') || '';
+      }
+      const fmtScheme = findFirstByLocalName(themeDoc, 'fmtScheme');
+      if (fmtScheme) {
+        const fillStyleLst = findFirstDirectChild(fmtScheme, 'fillStyleLst');
+        if (fillStyleLst) data.fillStyleLst = Array.from(fillStyleLst.children);
+        const bgFillStyleLst = findFirstDirectChild(fmtScheme, 'bgFillStyleLst');
+        if (bgFillStyleLst) data.bgFillStyleLst = Array.from(bgFillStyleLst.children);
+        const lnStyleLst = findFirstDirectChild(fmtScheme, 'lnStyleLst');
+        if (lnStyleLst) data.lnStyleLst = Array.from(lnStyleLst.children);
       }
     } catch {
       // keep defaults
     }
-    return colors;
+    return data;
   };
 
-  const baseThemeColors = await readThemeColors('ppt/theme/theme1.xml');
+  const baseTheme = await readThemeData('ppt/theme/theme1.xml');
 
   let slideCx = 12192000;
   let slideCy = 6858000;
@@ -889,16 +2277,16 @@ async function parsePptxToPages(
     : lowSpec
       ? total > 20
         ? 860
-        : 960
+        : 980
       : total > 18
-        ? 1080
-        : 1240;
+        ? 1120
+        : 1280;
   const canvasH = Math.max(200, Math.round(canvasW / aspectRatio));
-  const outputQuality = ultraLowRam ? 0.68 : lowSpec ? 0.72 : total > 24 ? 0.75 : 0.82;
+  const outputQuality = ultraLowRam ? 0.68 : lowSpec ? 0.74 : total > 24 ? 0.77 : 0.84;
   const pages: string[] = [];
 
   const layerCache = new Map<string, ParsedSlideLayer | null>();
-  const themeCache = new Map<string, Record<string, string>>();
+  const themeCache = new Map<string, ParsedThemeData>();
 
   const loadLayer = async (layerPath: string | null): Promise<ParsedSlideLayer | null> => {
     if (!layerPath) return null;
@@ -944,18 +2332,19 @@ async function parsePptxToPages(
       const masterLayer = await loadLayer(masterPath);
 
       // Theme per master if linked
-      let themeColors = baseThemeColors;
+      let theme = baseTheme;
       if (masterLayer) {
         const masterThemePath = findRelBySuffix(masterLayer.rels, '/theme');
         if (masterThemePath) {
           if (!themeCache.has(masterThemePath)) {
-            themeCache.set(masterThemePath, await readThemeColors(masterThemePath));
+            themeCache.set(masterThemePath, await readThemeData(masterThemePath));
           }
-          themeColors = themeCache.get(masterThemePath) ?? baseThemeColors;
+          theme = themeCache.get(masterThemePath) ?? baseTheme;
         }
       }
+      const themeColors = theme.colors;
 
-      // Read clrMap from slideMaster (fallback standard mapping)
+      // Read clrMap from slideMaster, then apply clrMapOvr from layout & slide
       const clrMap: Record<string, string> = {
         bg1: 'lt1',
         tx1: 'dk1',
@@ -967,15 +2356,26 @@ async function parsePptxToPages(
         accent4: 'accent4',
         accent5: 'accent5',
         accent6: 'accent6',
+        hlink: 'hlink',
+        folHlink: 'folHlink',
       };
-      if (masterLayer) {
-        const clrMapEl = findFirstByLocalName(masterLayer.doc, 'clrMap');
-        if (clrMapEl) {
-          for (const attr of Array.from(clrMapEl.attributes)) {
-            clrMap[attr.name] = attr.value;
-          }
+      const applyClrMapEl = (el: Element | null) => {
+        if (!el) return;
+        for (const attr of Array.from(el.attributes)) {
+          clrMap[attr.name] = attr.value;
         }
+      };
+      if (masterLayer) applyClrMapEl(findFirstByLocalName(masterLayer.doc, 'clrMap'));
+      for (const layer of [layoutLayer, slideLayer]) {
+        if (!layer) continue;
+        const ovr = findFirstDirectChild(layer.doc.documentElement, 'clrMapOvr');
+        const overrideMapping = findFirstDirectChild(ovr, 'overrideClrMapping');
+        if (overrideMapping) applyClrMapEl(overrideMapping);
       }
+
+      const layoutPhList = collectPlaceholders(layoutLayer);
+      const masterPhList = collectPlaceholders(masterLayer);
+      const masterTxStyles = masterLayer ? findFirstByLocalName(masterLayer.doc, 'txStyles') : null;
 
       const canvas = document.createElement('canvas');
       canvas.width = canvasW;
@@ -984,10 +2384,75 @@ async function parsePptxToPages(
       if (!ctx) throw new Error('Gagal membuat kanvas slide.');
 
       try {
+        const emuToX = (emu: number) => (emu / slideCx) * canvasW;
+        const emuToY = (emu: number) => (emu / slideCy) * canvasH;
+        const ptScale = canvasW / ((slideCx / 914400) * 72); // exact slide inches * 72pt -> canvas px
+
+        const paintFillElement = async (
+          fillEl: Element,
+          layer: ParsedSlideLayer,
+          box: { x: number; y: number; w: number; h: number },
+          tracePathFn: () => { evenOdd?: boolean; isOpenLine?: boolean } | void,
+          phClr: string | null = null,
+        ): Promise<{ painted: boolean; sampleHex: string | null }> => {
+          const tag = fillEl.localName;
+          if (tag === 'noFill') return { painted: false, sampleHex: null };
+          if (tag === 'solidFill') {
+            const hex = resolveColorNode(fillEl, themeColors, clrMap, null, phClr);
+            if (hex) {
+              const info = tracePathFn();
+              ctx.fillStyle = hex;
+              ctx.fill(info && info.evenOdd ? 'evenodd' : 'nonzero');
+              return { painted: true, sampleHex: hex };
+            }
+          } else if (tag === 'gradFill') {
+            const grad = buildCanvasGradient(ctx, fillEl, box, themeColors, clrMap, phClr);
+            if (grad) {
+              const info = tracePathFn();
+              ctx.fillStyle = grad;
+              ctx.fill(info && info.evenOdd ? 'evenodd' : 'nonzero');
+              const firstStop = findFirstByLocalName(fillEl, 'gs');
+              return { painted: true, sampleHex: resolveColorNode(firstStop, themeColors, clrMap, null, phClr) };
+            }
+          } else if (tag === 'pattFill') {
+            const pat = buildPatternFill(ctx, fillEl, themeColors, clrMap, phClr);
+            if (pat) {
+              const info = tracePathFn();
+              ctx.fillStyle = pat;
+              ctx.fill(info && info.evenOdd ? 'evenodd' : 'nonzero');
+              return {
+                painted: true,
+                sampleHex: resolveColorNode(findFirstDirectChild(fillEl, 'bgClr'), themeColors, clrMap, null, phClr),
+              };
+            }
+          } else if (tag === 'blipFill') {
+            const blip = findFirstByLocalName(fillEl, 'blip');
+            const rId = getEmbedRelId(blip);
+            const mediaPath = rId ? layer.rels.byId.get(rId) : null;
+            if (mediaPath) {
+              const fillImg = await loadZipImageCached(zip, mediaPath, imageCache);
+              if (fillImg) {
+                ctx.save();
+                const info = tracePathFn();
+                ctx.clip(info && info.evenOdd ? 'evenodd' : 'nonzero');
+                drawImageWithSrcRect(ctx, fillImg, box.x, box.y, box.w, box.h, fillEl);
+                ctx.restore();
+                return { painted: true, sampleHex: null };
+              }
+            }
+          }
+          return { painted: false, sampleHex: null };
+        };
+
         // 1. Background resolution: slide -> layout -> master
         let slideBgColor = themeColors[clrMap.bg1] || '#FFFFFF';
         ctx.fillStyle = slideBgColor;
         ctx.fillRect(0, 0, canvasW, canvasH);
+        const bgBox = { x: 0, y: 0, w: canvasW, h: canvasH };
+        const traceBg = () => {
+          ctx.beginPath();
+          ctx.rect(0, 0, canvasW, canvasH);
+        };
 
         const bgLayers = [slideLayer, layoutLayer, masterLayer].filter(
           (l): l is ParsedSlideLayer => Boolean(l),
@@ -1002,47 +2467,32 @@ async function parsePptxToPages(
           const bgRef = findDirectChildrenByLocalName(bgNode, 'bgRef')[0];
 
           if (bgPr) {
-            const solidFill = findDirectChildrenByLocalName(bgPr, 'solidFill')[0];
-            const gradFill = findDirectChildrenByLocalName(bgPr, 'gradFill')[0];
-            const blipFill = findDirectChildrenByLocalName(bgPr, 'blipFill')[0];
-
-            if (solidFill) {
-              const hex = resolveColorNode(solidFill, themeColors, clrMap, null);
-              if (hex) {
-                slideBgColor = hex;
-                ctx.fillStyle = hex;
-                ctx.fillRect(0, 0, canvasW, canvasH);
+            const fillChild =
+              findFirstDirectChild(bgPr, 'solidFill') ||
+              findFirstDirectChild(bgPr, 'gradFill') ||
+              findFirstDirectChild(bgPr, 'blipFill') ||
+              findFirstDirectChild(bgPr, 'pattFill');
+            if (fillChild) {
+              const res = await paintFillElement(fillChild, layer, bgBox, traceBg);
+              if (res.painted) {
+                if (res.sampleHex) slideBgColor = res.sampleHex;
                 paintedBg = true;
-              }
-            } else if (gradFill) {
-              const grad = buildCanvasGradient(ctx, gradFill, { x: 0, y: 0, w: canvasW, h: canvasH }, themeColors, clrMap);
-              if (grad) {
-                ctx.fillStyle = grad;
-                ctx.fillRect(0, 0, canvasW, canvasH);
-                const firstStop = findFirstByLocalName(gradFill, 'gs');
-                const stopHex = resolveColorNode(firstStop, themeColors, clrMap, null);
-                if (stopHex) slideBgColor = stopHex;
-                paintedBg = true;
-              }
-            }
-
-            if (blipFill) {
-              const blip = findFirstByLocalName(blipFill, 'blip');
-              const rId = getEmbedRelId(blip);
-              const mediaPath = rId ? layer.rels.byId.get(rId) : null;
-              if (mediaPath) {
-                const bgImg = await loadZipImageCached(zip, mediaPath, imageCache);
-                if (bgImg) {
-                  ctx.drawImage(bgImg, 0, 0, canvasW, canvasH);
-                  paintedBg = true;
-                }
               }
             }
           } else if (bgRef) {
-            const hex = resolveColorNode(bgRef, themeColors, clrMap, null);
-            if (hex) {
-              slideBgColor = hex;
-              ctx.fillStyle = hex;
+            const phClr = resolveColorNode(bgRef, themeColors, clrMap, null);
+            const idx = Number(bgRef.getAttribute('idx') || 0);
+            if (idx >= 1001 && idx - 1001 < theme.bgFillStyleLst.length) {
+              const themeBgFill = theme.bgFillStyleLst[idx - 1001];
+              const themeLayer: ParsedSlideLayer = { doc: layer.doc, rels: theme.rels };
+              const res = await paintFillElement(themeBgFill, themeLayer, bgBox, traceBg, phClr);
+              if (res.painted) {
+                if (res.sampleHex) slideBgColor = res.sampleHex;
+                paintedBg = true;
+              }
+            } else if (phClr) {
+              slideBgColor = phClr;
+              ctx.fillStyle = phClr;
               ctx.fillRect(0, 0, canvasW, canvasH);
               paintedBg = true;
             }
@@ -1051,196 +2501,557 @@ async function parsePptxToPages(
           if (paintedBg) break;
         }
 
-        const emuToX = (emu: number) => (emu / slideCx) * canvasW;
-        const emuToY = (emu: number) => (emu / slideCy) * canvasH;
+        const getDirectSpPr = (node: Element): Element | null =>
+          findFirstDirectChild(node, 'spPr');
 
-        const getXfrmBox = (
+        const getRawXfrmBox = (
           node: Element,
-        ): { x: number; y: number; w: number; h: number; rotDeg: number; flipH: boolean; flipV: boolean } | null => {
-          const spPr = findDirectChildrenByLocalName(node, 'spPr')[0] || findFirstByLocalName(node, 'spPr');
-          const xfrm = spPr ? findDirectChildrenByLocalName(spPr, 'xfrm')[0] || findFirstByLocalName(spPr, 'xfrm') : findFirstByLocalName(node, 'xfrm');
+        ): { x: number; y: number; w: number; h: number; emuW: number; emuH: number; rotDeg: number; flipH: boolean; flipV: boolean } | null => {
+          const spPr = getDirectSpPr(node);
+          const xfrm = spPr
+            ? findFirstDirectChild(spPr, 'xfrm')
+            : findFirstDirectChild(node, 'xfrm') || findFirstByLocalName(node, 'xfrm');
           if (!xfrm) return null;
-          const off = findDirectChildrenByLocalName(xfrm, 'off')[0] || findFirstByLocalName(xfrm, 'off');
-          const ext = findDirectChildrenByLocalName(xfrm, 'ext')[0] || findFirstByLocalName(xfrm, 'ext');
+          const off = findFirstDirectChild(xfrm, 'off');
+          const ext = findFirstDirectChild(xfrm, 'ext');
           if (!off || !ext) return null;
-          const x = emuToX(Number(off.getAttribute('x') || 0));
-          const y = emuToY(Number(off.getAttribute('y') || 0));
-          const w = emuToX(Number(ext.getAttribute('cx') || 0));
-          const h = emuToY(Number(ext.getAttribute('cy') || 0));
+          const emuX = Number(off.getAttribute('x') || 0);
+          const emuY = Number(off.getAttribute('y') || 0);
+          const emuW = Number(ext.getAttribute('cx') || 0);
+          const emuH = Number(ext.getAttribute('cy') || 0);
+          const x = emuToX(emuX);
+          const y = emuToY(emuY);
+          const w = emuToX(emuW);
+          const h = emuToY(emuH);
           if (!Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0 || (w === 0 && h === 0)) return null;
           const rotRaw = Number(xfrm.getAttribute('rot') || 0);
           const rotDeg = Number.isFinite(rotRaw) ? rotRaw / 60000 : 0;
           const flipH = xfrm.getAttribute('flipH') === '1';
           const flipV = xfrm.getAttribute('flipV') === '1';
-          return { x, y, w, h, rotDeg, flipH, flipV };
+          return { x, y, w, h, emuW, emuH, rotDeg, flipH, flipV };
         };
 
-        const traceShapePath = (
-          prst: string,
-          x: number,
-          y: number,
-          w: number,
-          h: number,
-        ) => {
-          ctx.beginPath();
-          if (prst === 'ellipse') {
-            ctx.ellipse(x + w / 2, y + h / 2, Math.max(1, w / 2), Math.max(1, h / 2), 0, 0, Math.PI * 2);
-          } else if (prst === 'roundRect') {
-            const r = Math.min(w, h) * 0.14;
-            drawRoundedRectPath(ctx, x, y, w, h, r);
-          } else if (prst === 'triangle' || prst === 'isoscelesTriangle') {
-            ctx.moveTo(x + w / 2, y);
-            ctx.lineTo(x + w, y + h);
-            ctx.lineTo(x, y + h);
-            ctx.closePath();
-          } else if (prst === 'rightArrow') {
-            const shaftH = h * 0.45;
-            const headX = x + w * 0.62;
-            ctx.moveTo(x, y + (h - shaftH) / 2);
-            ctx.lineTo(headX, y + (h - shaftH) / 2);
-            ctx.lineTo(headX, y);
-            ctx.lineTo(x + w, y + h / 2);
-            ctx.lineTo(headX, y + h);
-            ctx.lineTo(headX, y + (h + shaftH) / 2);
-            ctx.lineTo(x, y + (h + shaftH) / 2);
-            ctx.closePath();
-          } else {
-            ctx.rect(x, y, w, h);
+        const applyOuterShadow = (spPr: Element | null) => {
+          if (ultraLowRam || !spPr) return;
+          const effectLst = findFirstDirectChild(spPr, 'effectLst');
+          const outerShdw = findFirstDirectChild(effectLst, 'outerShdw');
+          if (!outerShdw) return;
+          const shdwColor = resolveColorNode(outerShdw, themeColors, clrMap, 'rgba(0,0,0,0.28)');
+          if (!shdwColor) return;
+          const blur = emuToX(Number(outerShdw.getAttribute('blurRad') || 0));
+          const dist = emuToX(Number(outerShdw.getAttribute('dist') || 0));
+          const dirRad = ((Number(outerShdw.getAttribute('dir') || 0) / 60000) * Math.PI) / 180;
+          ctx.shadowColor = shdwColor;
+          ctx.shadowBlur = Math.max(0, Math.min(28, blur * 1.1));
+          ctx.shadowOffsetX = Math.cos(dirRad) * dist;
+          ctx.shadowOffsetY = Math.sin(dirRad) * dist;
+        };
+
+        const clearShadow = () => {
+          ctx.shadowColor = 'transparent';
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = 0;
+        };
+
+        const resolveTextLevelProps = (
+          lstStyleChain: Array<Element | null>,
+          lvl: number,
+        ): {
+          pPrs: Element[];
+          rPrs: Element[];
+        } => {
+          const pPrs: Element[] = [];
+          const rPrs: Element[] = [];
+          const tag = `lvl${Math.max(1, Math.min(9, lvl + 1))}pPr`;
+          for (const lst of lstStyleChain) {
+            if (!lst) continue;
+            const pPr = findFirstDirectChild(lst, tag) || findFirstDirectChild(lst, 'defPPr');
+            if (pPr) {
+              pPrs.push(pPr);
+              const defRPr = findFirstDirectChild(pPr, 'defRPr');
+              if (defRPr) rPrs.push(defRPr);
+            }
           }
+          return { pPrs, rPrs };
         };
 
         const drawShapeText = (
           node: Element,
+          layoutPh: Element | null,
+          masterPh: Element | null,
           box: { x: number; y: number; w: number; h: number },
           shapeFillHex: string | null,
+          scaleHint = 1,
         ) => {
-          const txBody = findDirectChildrenByLocalName(node, 'txBody')[0];
+          const txBody = findFirstDirectChild(node, 'txBody');
           if (!txBody) return;
           const paragraphs = findDirectChildrenByLocalName(txBody, 'p');
           if (paragraphs.length === 0) return;
 
-          const nvSpPr = findDirectChildrenByLocalName(node, 'nvSpPr')[0];
-          const ph = nvSpPr ? findFirstByLocalName(nvSpPr, 'ph') : null;
-          const phType = ph?.getAttribute('type') || '';
+          const ph = getDirectPlaceholderInfo(node);
+          const phType = ph?.type || '';
+          const styleEl = findFirstDirectChild(node, 'style');
+          const fontRef = findFirstDirectChild(styleEl, 'fontRef');
+          const fontRefColor = fontRef ? resolveColorNode(fontRef, themeColors, clrMap, null) : null;
 
-          const defaultPt =
-            phType === 'ctrTitle' || phType === 'title' ? 36 : phType === 'subTitle' ? 22 : 18;
-          const defaultBold = phType === 'ctrTitle' || phType === 'title';
+          const layoutTxBody = layoutPh ? findFirstDirectChild(layoutPh, 'txBody') : null;
+          const masterTxBody = masterPh ? findFirstDirectChild(masterPh, 'txBody') : null;
+          const masterStyleBlock =
+            phType === 'ctrTitle' || phType === 'title'
+              ? findFirstDirectChild(masterTxStyles, 'titleStyle')
+              : phType === 'body' || phType === 'subTitle' || phType === 'obj' || (ph && !phType)
+                ? findFirstDirectChild(masterTxStyles, 'bodyStyle')
+                : findFirstDirectChild(masterTxStyles, 'otherStyle');
 
-          const surfaceColor = shapeFillHex || slideBgColor;
-          const defaultTextColor = isDarkHex(surfaceColor) ? '#F8FAFC' : '#0F172A';
+          // Highest priority first
+          const lstStyleChain = [
+            findFirstDirectChild(txBody, 'lstStyle'),
+            findFirstDirectChild(layoutTxBody, 'lstStyle'),
+            findFirstDirectChild(masterTxBody, 'lstStyle'),
+            masterStyleBlock,
+          ];
 
-          const bodyPr = findDirectChildrenByLocalName(txBody, 'bodyPr')[0];
-          const anchor = bodyPr?.getAttribute('anchor') || (phType === 'ctrTitle' ? 'ctr' : 't');
-          const pad = 10;
-          const innerW = Math.max(20, box.w - pad * 2);
+          const bodyPrs = [
+            findFirstDirectChild(txBody, 'bodyPr'),
+            findFirstDirectChild(layoutTxBody, 'bodyPr'),
+            findFirstDirectChild(masterTxBody, 'bodyPr'),
+          ];
+          const getBodyAttr = (attr: string): string | null => {
+            for (const bp of bodyPrs) {
+              const v = bp?.getAttribute(attr);
+              if (v !== null && v !== undefined && v !== '') return v;
+            }
+            return null;
+          };
 
-          interface RenderedPara {
-            lines: string[];
-            fontSize: number;
-            lineH: number;
-            bold: boolean;
-            italic: boolean;
-            color: string;
-            align: string;
+          const padL = getBodyAttr('lIns') !== null ? emuToX(Number(getBodyAttr('lIns'))) : Math.min(12, box.w * 0.04);
+          const padR = getBodyAttr('rIns') !== null ? emuToX(Number(getBodyAttr('rIns'))) : Math.min(12, box.w * 0.04);
+          const padT = getBodyAttr('tIns') !== null ? emuToY(Number(getBodyAttr('tIns'))) : Math.min(8, box.h * 0.04);
+          const padB = getBodyAttr('bIns') !== null ? emuToY(Number(getBodyAttr('bIns'))) : Math.min(8, box.h * 0.04);
+          const anchor = getBodyAttr('anchor') || (phType === 'ctrTitle' ? 'ctr' : 't');
+          const noWrap = getBodyAttr('wrap') === 'none';
+          const textRotRaw = Number(getBodyAttr('rot') || 0);
+          const vert = getBodyAttr('vert') || '';
+
+          let normFontScale = 1;
+          for (const bp of bodyPrs) {
+            const normAutofit = findFirstDirectChild(bp, 'normAutofit');
+            if (normAutofit) {
+              const fs = Number(normAutofit.getAttribute('fontScale'));
+              if (Number.isFinite(fs) && fs > 0) {
+                normFontScale = Math.max(0.45, Math.min(1.5, fs / 100000));
+                break;
+              }
+            }
           }
 
-          const renderedParas: RenderedPara[] = [];
+          const basePt = phType === 'ctrTitle' || phType === 'title' ? 36 : phType === 'subTitle' ? 22 : 18;
+          const surfaceColor = shapeFillHex || slideBgColor;
+          const contrastFallback = isDarkHex(surfaceColor) ? '#F8FAFC' : '#0F172A';
+          const defaultFontFamily = resolveFontFamily(
+            phType === 'ctrTitle' || phType === 'title' ? '+mj-lt' : '+mn-lt',
+            theme,
+          );
+
+          const innerW = Math.max(12, box.w - padL - padR);
+          const innerH = Math.max(12, box.h - padT - padB);
+
+          const extractRunStyle = (rPrs: Array<Element | null>, fallbackStyle: TextRunStyle): TextRunStyle => {
+            const s: TextRunStyle = { ...fallbackStyle };
+            // Apply from lowest priority -> highest priority
+            for (let i = rPrs.length - 1; i >= 0; i--) {
+              const rPr = rPrs[i];
+              if (!rPr) continue;
+              const sz = Number(rPr.getAttribute('sz'));
+              if (Number.isFinite(sz) && sz > 0) s.fontPt = sz / 100;
+              if (rPr.getAttribute('b') === '1') s.bold = true;
+              else if (rPr.getAttribute('b') === '0') s.bold = false;
+              if (rPr.getAttribute('i') === '1') s.italic = true;
+              else if (rPr.getAttribute('i') === '0') s.italic = false;
+              const u = rPr.getAttribute('u');
+              if (u && u !== 'none') s.underline = true;
+              else if (u === 'none') s.underline = false;
+              const strike = rPr.getAttribute('strike');
+              if (strike && strike !== 'noStrike') s.strike = true;
+              else if (strike === 'noStrike') s.strike = false;
+              const baseline = Number(rPr.getAttribute('baseline'));
+              if (Number.isFinite(baseline) && baseline !== 0) s.baseline = baseline;
+
+              const solid = findFirstDirectChild(rPr, 'solidFill');
+              const grad = findFirstDirectChild(rPr, 'gradFill');
+              const c =
+                resolveColorNode(solid, themeColors, clrMap, null) ||
+                resolveColorNode(findFirstByLocalName(grad, 'gs'), themeColors, clrMap, null);
+              if (c) s.color = c;
+
+              const hl = findFirstDirectChild(rPr, 'highlight');
+              if (hl) {
+                const hlc = resolveColorNode(hl, themeColors, clrMap, null);
+                if (hlc) s.highlight = hlc;
+              }
+
+              const latin = findFirstDirectChild(rPr, 'latin') || findFirstDirectChild(rPr, 'ea');
+              const tf = latin?.getAttribute('typeface');
+              if (tf) s.fontFamily = resolveFontFamily(tf, theme);
+            }
+            return s;
+          };
+
+          const setCtxFont = (style: TextRunStyle, shrink = 1): number => {
+            const subScale = style.baseline && Math.abs(style.baseline) >= 10000 ? 0.68 : 1;
+            const px = Math.max(7, Math.min(110, style.fontPt * ptScale * normFontScale * scaleHint * shrink * subScale));
+            ctx.font = `${style.italic ? 'italic ' : ''}${style.bold ? '700' : '400'} ${px}px ${style.fontFamily}`;
+            return px;
+          };
+
+          interface ParsedPara {
+            segments: StyledTextSegment[];
+            align: string;
+            marL: number;
+            indent: number;
+            spcBef: number;
+            spcAft: number;
+            lnSpcMul: number;
+            lnSpcPts: number | null;
+            bulletText: string;
+            bulletColor: string;
+            bulletSizePct: number;
+            paraBaseStyle: TextRunStyle;
+          }
+
+          const parsedParas: ParsedPara[] = [];
+          const autoNumCounter: Record<number, number> = {};
+
           for (const p of paragraphs) {
-            const pPr = findDirectChildrenByLocalName(p, 'pPr')[0];
-            const align = pPr?.getAttribute('algn') || (phType === 'ctrTitle' || phType === 'subTitle' ? 'ctr' : 'l');
-            const hasBullet = Boolean(pPr && (findFirstByLocalName(pPr, 'buChar') || findFirstByLocalName(pPr, 'buAutoNum')));
+            const pPr = findFirstDirectChild(p, 'pPr');
+            const lvl = Number(pPr?.getAttribute('lvl') || 0);
+            const { pPrs: inheritedPPrs, rPrs: inheritedRPrs } = resolveTextLevelProps(lstStyleChain, lvl);
+            const pPrChain = pPr ? [pPr, ...inheritedPPrs] : inheritedPPrs;
+            const getPAttr = (attr: string): string | null => {
+              for (const el of pPrChain) {
+                const v = el.getAttribute(attr);
+                if (v !== null && v !== undefined && v !== '') return v;
+              }
+              return null;
+            };
 
-            const defRPr = pPr ? findDirectChildrenByLocalName(pPr, 'defRPr')[0] : null;
-            let fontPt = defaultPt;
-            let bold = defaultBold;
-            let italic = false;
-            let textColor = defaultTextColor;
+            const align = getPAttr('algn') || (phType === 'ctrTitle' || phType === 'subTitle' ? 'ctr' : 'l');
+            const marLRaw = getPAttr('marL');
+            const indentRaw = getPAttr('indent');
+            const marL = marLRaw !== null ? emuToX(Number(marLRaw)) : 0;
+            const indent = indentRaw !== null ? emuToX(Number(indentRaw)) : 0;
 
-            if (defRPr) {
-              const defSz = Number(defRPr.getAttribute('sz'));
-              if (Number.isFinite(defSz) && defSz > 0) fontPt = defSz / 100;
-              if (defRPr.getAttribute('b') === '1') bold = true;
-              if (defRPr.getAttribute('i') === '1') italic = true;
-              const defSolid = findDirectChildrenByLocalName(defRPr, 'solidFill')[0];
-              const resolvedDef = resolveColorNode(defSolid, themeColors, clrMap, null);
-              if (resolvedDef) textColor = resolvedDef;
+            let spcBef = 0;
+            let spcAft = 0;
+            let lnSpcMul = 1.22;
+            let lnSpcPts: number | null = null;
+            for (const el of pPrChain) {
+              if (spcBef === 0) {
+                const sb = findFirstDirectChild(el, 'spcBef');
+                const pts = findFirstDirectChild(sb, 'spcPts');
+                if (pts) spcBef = (Number(pts.getAttribute('val') || 0) / 100) * ptScale;
+              }
+              if (spcAft === 0) {
+                const sa = findFirstDirectChild(el, 'spcAft');
+                const pts = findFirstDirectChild(sa, 'spcPts');
+                if (pts) spcAft = (Number(pts.getAttribute('val') || 0) / 100) * ptScale;
+              }
+              const ls = findFirstDirectChild(el, 'lnSpc');
+              if (ls && lnSpcPts === null && lnSpcMul === 1.22) {
+                const pct = findFirstDirectChild(ls, 'spcPct');
+                const pts = findFirstDirectChild(ls, 'spcPts');
+                if (pct) lnSpcMul = Math.max(0.85, Math.min(2.6, Number(pct.getAttribute('val') || 120000) / 100000 * 1.12));
+                else if (pts) lnSpcPts = (Number(pts.getAttribute('val') || 0) / 100) * ptScale;
+              }
             }
 
-            const runs = findDirectChildrenByLocalName(p, 'r');
-            const fields = findDirectChildrenByLocalName(p, 'fld');
-            const allTextNodes = [...runs, ...fields];
+            const paraDefRPr = findFirstDirectChild(pPr, 'defRPr');
+            const paraBaseStyle = extractRunStyle(
+              paraDefRPr ? [paraDefRPr, ...inheritedRPrs] : inheritedRPrs,
+              {
+                fontPt: basePt,
+                bold: phType === 'ctrTitle' || phType === 'title',
+                italic: false,
+                underline: false,
+                strike: false,
+                color: fontRefColor || contrastFallback,
+                fontFamily: defaultFontFamily,
+              },
+            );
 
-            let fullText = '';
-            if (allTextNodes.length === 0) {
-              fullText = (p.textContent || '').trim();
-            } else {
-              for (const r of allTextNodes) {
-                const tNode = findFirstByLocalName(r, 't');
-                const chunk = tNode?.textContent || '';
-                fullText += chunk;
-
-                const rPr = findDirectChildrenByLocalName(r, 'rPr')[0];
-                if (rPr && chunk.trim()) {
-                  const sz = Number(rPr.getAttribute('sz'));
-                  if (Number.isFinite(sz) && sz > 0) fontPt = sz / 100;
-                  if (rPr.getAttribute('b') === '1') bold = true;
-                  else if (rPr.getAttribute('b') === '0') bold = false;
-                  if (rPr.getAttribute('i') === '1') italic = true;
-                  const solid = findDirectChildrenByLocalName(rPr, 'solidFill')[0];
-                  const resolved = resolveColorNode(solid, themeColors, clrMap, null);
-                  if (resolved) textColor = resolved;
+            // Bullet detection along pPr chain
+            let bulletText = '';
+            let bulletColor = paraBaseStyle.color;
+            let bulletSizePct = 1;
+            let decidedBullet = false;
+            for (const el of pPrChain) {
+              if (!decidedBullet) {
+                if (findFirstDirectChild(el, 'buNone')) {
+                  bulletText = '';
+                  decidedBullet = true;
+                } else {
+                  const buChar = findFirstDirectChild(el, 'buChar');
+                  const buAuto = findFirstDirectChild(el, 'buAutoNum');
+                  if (buChar) {
+                    const ch = buChar.getAttribute('char') || '•';
+                    bulletText = `${ch} `;
+                    decidedBullet = true;
+                  } else if (buAuto) {
+                    const idx = autoNumCounter[lvl] || 0;
+                    autoNumCounter[lvl] = idx + 1;
+                    bulletText = parseAutoNumLabel(buAuto.getAttribute('type') || 'arabicPeriod', idx);
+                    decidedBullet = true;
+                  }
                 }
               }
+              const buClr = findFirstDirectChild(el, 'buClr');
+              if (buClr && bulletColor === paraBaseStyle.color) {
+                const resolved = resolveColorNode(buClr, themeColors, clrMap, null);
+                if (resolved) bulletColor = resolved;
+              }
+              const buSzPct = findFirstDirectChild(el, 'buSzPct');
+              if (buSzPct) {
+                const v = Number(buSzPct.getAttribute('val'));
+                if (Number.isFinite(v) && v > 0) bulletSizePct = Math.max(0.5, Math.min(1.6, v / 100000));
+              }
             }
 
-            const cleanText = fullText.trim();
-            if (!cleanText) continue;
+            const segments: StyledTextSegment[] = [];
+            for (const child of Array.from(p.children)) {
+              if (child.localName === 'r' || child.localName === 'fld') {
+                const tNode = findFirstDirectChild(child, 't') || findFirstByLocalName(child, 't');
+                const txt = tNode?.textContent || '';
+                if (!txt) continue;
+                const rPr = findFirstDirectChild(child, 'rPr');
+                const runStyle = extractRunStyle(rPr ? [rPr] : [], paraBaseStyle);
+                segments.push({ text: txt, style: runStyle });
+              } else if (child.localName === 'br') {
+                segments.push({ text: '', style: paraBaseStyle, isBreak: true });
+              }
+            }
 
-            const displayStr = hasBullet ? `• ${cleanText}` : cleanText;
-            const pxSize = Math.max(11, Math.min(72, Math.round(fontPt * (canvasW / 960))));
-            const lineH = Math.round(pxSize * 1.26);
+            if (segments.length === 0) {
+              // Empty paragraph acts as spacing unless it's the only one
+              if (paragraphs.length > 1) {
+                parsedParas.push({
+                  segments: [{ text: ' ', style: paraBaseStyle }],
+                  align,
+                  marL,
+                  indent,
+                  spcBef,
+                  spcAft,
+                  lnSpcMul,
+                  lnSpcPts,
+                  bulletText: '',
+                  bulletColor,
+                  bulletSizePct,
+                  paraBaseStyle,
+                });
+              }
+              continue;
+            }
 
-            ctx.font = `${italic ? 'italic ' : ''}${bold ? '700' : '400'} ${pxSize}px "Plus Jakarta Sans", sans-serif`;
-            const lines = wrapTextLines(ctx, displayStr, innerW);
-            if (lines.length > 0) {
-              renderedParas.push({ lines, fontSize: pxSize, lineH, bold, italic, color: textColor, align });
+            const hasVisibleText = segments.some((s) => s.text.trim().length > 0);
+            if (!hasVisibleText) bulletText = '';
+
+            parsedParas.push({
+              segments,
+              align,
+              marL,
+              indent,
+              spcBef,
+              spcAft,
+              lnSpcMul,
+              lnSpcPts,
+              bulletText,
+              bulletColor,
+              bulletSizePct,
+              paraBaseStyle,
+            });
+          }
+
+          if (parsedParas.length === 0) return;
+
+          interface LayoutLine {
+            tokens: Array<{ text: string; style: TextRunStyle; width: number; px: number }>;
+            width: number;
+            maxPx: number;
+            lineH: number;
+            align: string;
+            marL: number;
+            isFirstLine: boolean;
+            bulletText: string;
+            bulletColor: string;
+            bulletPx: number;
+            indent: number;
+          }
+
+          const buildLayout = (shrink: number): { lines: LayoutLine[]; totalH: number; paraGaps: number[] } => {
+            const lines: LayoutLine[] = [];
+            const paraGaps: number[] = [];
+            let totalH = 0;
+
+            for (const para of parsedParas) {
+              const availW = noWrap
+                ? 1e6
+                : Math.max(20, innerW - Math.max(0, para.marL));
+              const lineGroups: Array<Array<{ text: string; style: TextRunStyle; width: number; px: number }>> = [[]];
+              let curW = 0;
+
+              for (const seg of para.segments) {
+                if (seg.isBreak) {
+                  lineGroups.push([]);
+                  curW = 0;
+                  continue;
+                }
+                const px = setCtxFont(seg.style, shrink);
+                const pieces = seg.text.split(/(\s+)/);
+                for (const piece of pieces) {
+                  if (!piece) continue;
+                  const pw = ctx.measureText(piece).width;
+                  const isSpace = /^\s+$/.test(piece);
+                  if (!noWrap && curW > 0 && curW + pw > availW && !isSpace) {
+                    // Trim trailing spaces on previous line
+                    const prevLine = lineGroups[lineGroups.length - 1];
+                    while (prevLine.length > 0 && /^\s+$/.test(prevLine[prevLine.length - 1].text)) {
+                      prevLine.pop();
+                    }
+                    lineGroups.push([{ text: piece, style: seg.style, width: pw, px }]);
+                    curW = pw;
+                  } else if (!noWrap && curW === 0 && pw > availW && !isSpace) {
+                    // Hard-wrap ultra-long word
+                    let buf = '';
+                    let bufW = 0;
+                    for (const ch of piece) {
+                      const cw = ctx.measureText(ch).width;
+                      if (buf && bufW + cw > availW) {
+                        lineGroups[lineGroups.length - 1].push({ text: buf, style: seg.style, width: bufW, px });
+                        lineGroups.push([]);
+                        buf = ch;
+                        bufW = cw;
+                      } else {
+                        buf += ch;
+                        bufW += cw;
+                      }
+                    }
+                    if (buf) {
+                      lineGroups[lineGroups.length - 1].push({ text: buf, style: seg.style, width: bufW, px });
+                      curW = bufW;
+                    }
+                  } else {
+                    if (curW === 0 && isSpace && lineGroups.length > 1) continue;
+                    lineGroups[lineGroups.length - 1].push({ text: piece, style: seg.style, width: pw, px });
+                    curW += pw;
+                  }
+                }
+              }
+
+              totalH += para.spcBef * shrink;
+              const basePx = setCtxFont(para.paraBaseStyle, shrink);
+              for (let li = 0; li < lineGroups.length; li++) {
+                const toks = lineGroups[li];
+                while (toks.length > 0 && /^\s+$/.test(toks[toks.length - 1].text)) toks.pop();
+                const lineW = toks.reduce((a, t) => a + t.width, 0);
+                const maxPx = toks.reduce((m, t) => Math.max(m, t.px), basePx);
+                const lineH = para.lnSpcPts !== null ? para.lnSpcPts * shrink : maxPx * para.lnSpcMul;
+                lines.push({
+                  tokens: toks,
+                  width: lineW,
+                  maxPx,
+                  lineH,
+                  align: para.align,
+                  marL: Math.max(0, para.marL),
+                  isFirstLine: li === 0,
+                  bulletText: li === 0 ? para.bulletText : '',
+                  bulletColor: para.bulletColor,
+                  bulletPx: Math.max(7, basePx * para.bulletSizePct),
+                  indent: para.indent,
+                });
+                paraGaps.push(li === lineGroups.length - 1 ? para.spcAft * shrink : 0);
+                totalH += lineH;
+              }
+              totalH += para.spcAft * shrink;
+            }
+
+            return { lines, totalH, paraGaps };
+          };
+
+          // Auto-shrink safeguard if text slightly overflows box height (common with font substitution)
+          let shrink = 1;
+          let layout = buildLayout(shrink);
+          if (layout.totalH > innerH * 1.08 && innerH >= 24 && !noWrap) {
+            const est = Math.max(0.6, Math.sqrt(innerH / layout.totalH));
+            shrink = est;
+            layout = buildLayout(shrink);
+            if (layout.totalH > innerH * 1.08 && shrink > 0.55) {
+              shrink = Math.max(0.52, shrink * (innerH / layout.totalH));
+              layout = buildLayout(shrink);
             }
           }
 
-          if (renderedParas.length === 0) return;
-          const totalH = renderedParas.reduce((acc, p) => acc + p.lines.length * p.lineH + 6, 0);
+          ctx.save();
+          if (Math.abs(textRotRaw) > 10000 || vert === 'vert' || vert === 'vert270') {
+            ctx.translate(box.x + box.w / 2, box.y + box.h / 2);
+            const rot = vert === 'vert' ? Math.PI / 2 : vert === 'vert270' ? -Math.PI / 2 : ((textRotRaw / 60000) * Math.PI) / 180;
+            ctx.rotate(rot);
+            ctx.translate(-(box.x + box.w / 2), -(box.y + box.h / 2));
+          }
+
+          ctx.beginPath();
+          ctx.rect(box.x - 4, box.y - 4, box.w + 8, box.h + 8);
+          ctx.clip();
+          ctx.textBaseline = 'alphabetic';
+
           let cursorY =
             anchor === 'ctr'
-              ? box.y + Math.max(pad, (box.h - totalH) / 2)
+              ? box.y + padT + Math.max(0, (innerH - layout.totalH) / 2)
               : anchor === 'b'
-                ? box.y + Math.max(pad, box.h - totalH - pad)
-                : box.y + pad;
+                ? box.y + box.h - padB - layout.totalH
+                : box.y + padT;
 
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(box.x, box.y, box.w, box.h);
-          ctx.clip();
-          ctx.textBaseline = 'top';
-
-          for (const para of renderedParas) {
-            ctx.font = `${para.italic ? 'italic ' : ''}${para.bold ? '700' : '400'} ${para.fontSize}px "Plus Jakarta Sans", sans-serif`;
-            ctx.fillStyle = para.color;
-            for (const line of para.lines) {
-              let drawX = box.x + pad;
-              if (para.align === 'ctr') {
-                ctx.textAlign = 'center';
-                drawX = box.x + box.w / 2;
-              } else if (para.align === 'r') {
-                ctx.textAlign = 'right';
-                drawX = box.x + box.w - pad;
-              } else {
-                ctx.textAlign = 'left';
-              }
-              ctx.fillText(line, drawX, cursorY);
-              cursorY += para.lineH;
+          for (let i = 0; i < layout.lines.length; i++) {
+            const line = layout.lines[i];
+            const availW = Math.max(12, innerW - line.marL);
+            let drawX = box.x + padL + line.marL;
+            if (line.align === 'ctr') {
+              drawX = box.x + padL + line.marL + (availW - line.width) / 2;
+            } else if (line.align === 'r') {
+              drawX = box.x + box.w - padR - line.width;
             }
-            cursorY += 6;
+
+            const baselineY = cursorY + line.maxPx * 0.88;
+
+            if (line.isFirstLine && line.bulletText) {
+              ctx.font = `700 ${line.bulletPx}px ${defaultFontFamily}`;
+              ctx.fillStyle = line.bulletColor;
+              ctx.textAlign = 'left';
+              const bulletX = line.align === 'ctr'
+                ? drawX - ctx.measureText(line.bulletText).width
+                : box.x + padL + Math.max(0, line.marL + line.indent);
+              ctx.fillText(line.bulletText, bulletX, baselineY);
+            }
+
+            ctx.textAlign = 'left';
+            for (const tok of line.tokens) {
+              const px = setCtxFont(tok.style, shrink);
+              const yShift = tok.style.baseline ? -(tok.style.baseline / 100000) * px * 0.8 : 0;
+              if (tok.style.highlight) {
+                ctx.fillStyle = tok.style.highlight;
+                ctx.fillRect(drawX, cursorY + (line.maxPx - px) * 0.4, tok.width, px * 1.12);
+              }
+              ctx.fillStyle = tok.style.color;
+              ctx.fillText(tok.text, drawX, baselineY + yShift);
+              if (tok.style.underline) {
+                ctx.fillRect(drawX, baselineY + yShift + Math.max(1, px * 0.09), tok.width, Math.max(1, px * 0.06));
+              }
+              if (tok.style.strike) {
+                ctx.fillRect(drawX, baselineY + yShift - px * 0.28, tok.width, Math.max(1, px * 0.06));
+              }
+              drawX += tok.width;
+            }
+
+            cursorY += line.lineH + (layout.paraGaps[i] || 0);
           }
           ctx.restore();
         };
@@ -1252,17 +3063,19 @@ async function parsePptxToPages(
           const spTree = findFirstByLocalName(layer.doc, 'spTree');
           if (!spTree) return;
 
-          const renderElement = async (node: Element, parentTransform?: { tx: number; ty: number; sx: number; sy: number }): Promise<void> => {
+          const renderElement = async (node: Element, parentTransform?: GroupTransform): Promise<void> => {
+            if (isShapeHidden(node)) return;
             const name = node.localName;
+
             if (name === 'grpSp') {
-              const grpSpPr = findDirectChildrenByLocalName(node, 'grpSpPr')[0];
-              const xfrm = grpSpPr ? findFirstByLocalName(grpSpPr, 'xfrm') : null;
+              const grpSpPr = findFirstDirectChild(node, 'grpSpPr');
+              const xfrm = findFirstDirectChild(grpSpPr, 'xfrm');
               let nextTransform = parentTransform;
               if (xfrm) {
-                const off = findDirectChildrenByLocalName(xfrm, 'off')[0];
-                const ext = findDirectChildrenByLocalName(xfrm, 'ext')[0];
-                const chOff = findDirectChildrenByLocalName(xfrm, 'chOff')[0];
-                const chExt = findDirectChildrenByLocalName(xfrm, 'chExt')[0];
+                const off = findFirstDirectChild(xfrm, 'off');
+                const ext = findFirstDirectChild(xfrm, 'ext');
+                const chOff = findFirstDirectChild(xfrm, 'chOff');
+                const chExt = findFirstDirectChild(xfrm, 'chExt');
                 if (off && ext && chOff && chExt) {
                   const ox = emuToX(Number(off.getAttribute('x') || 0));
                   const oy = emuToY(Number(off.getAttribute('y') || 0));
@@ -1272,13 +3085,57 @@ async function parsePptxToPages(
                   const cy = emuToY(Number(chOff.getAttribute('y') || 0));
                   const cw = emuToX(Number(chExt.getAttribute('cx') || 1));
                   const ch = emuToY(Number(chExt.getAttribute('cy') || 1));
+                  const rotRaw = Number(xfrm.getAttribute('rot') || 0);
+                  const rotDeg = Number.isFinite(rotRaw) ? rotRaw / 60000 : 0;
+                  const flipH = xfrm.getAttribute('flipH') === '1';
+                  const flipV = xfrm.getAttribute('flipV') === '1';
+
                   if (cw > 0 && ch > 0) {
-                    nextTransform = {
-                      tx: ox - cx * (ow / cw),
-                      ty: oy - cy * (oh / ch),
-                      sx: ow / cw,
-                      sy: oh / ch,
-                    };
+                    const localSx = ow / cw;
+                    const localSy = oh / ch;
+                    const localTx = ox - cx * localSx;
+                    const localTy = oy - cy * localSy;
+
+                    // If group has rotation or flip, isolate with canvas transform cleanly
+                    if (rotDeg || flipH || flipV) {
+                      ctx.save();
+                      const gcx = parentTransform ? parentTransform.tx + (ox + ow / 2) * parentTransform.sx : ox + ow / 2;
+                      const gcy = parentTransform ? parentTransform.ty + (oy + oh / 2) * parentTransform.sy : oy + oh / 2;
+                      ctx.translate(gcx, gcy);
+                      if (rotDeg) ctx.rotate((rotDeg * Math.PI) / 180);
+                      if (flipH || flipV) ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+                      ctx.translate(-gcx, -gcy);
+
+                      const composed: GroupTransform = parentTransform
+                        ? {
+                            tx: parentTransform.tx + localTx * parentTransform.sx,
+                            ty: parentTransform.ty + localTy * parentTransform.sy,
+                            sx: parentTransform.sx * localSx,
+                            sy: parentTransform.sy * localSy,
+                            rotDeg: 0,
+                            flipH: false,
+                            flipV: false,
+                          }
+                        : { tx: localTx, ty: localTy, sx: localSx, sy: localSy, rotDeg: 0, flipH: false, flipV: false };
+
+                      for (const child of unwrapSpTreeChildren(node)) {
+                        await renderElement(child, composed);
+                      }
+                      ctx.restore();
+                      return;
+                    }
+
+                    nextTransform = parentTransform
+                      ? {
+                          tx: parentTransform.tx + localTx * parentTransform.sx,
+                          ty: parentTransform.ty + localTy * parentTransform.sy,
+                          sx: parentTransform.sx * localSx,
+                          sy: parentTransform.sy * localSy,
+                          rotDeg: 0,
+                          flipH: false,
+                          flipV: false,
+                        }
+                      : { tx: localTx, ty: localTy, sx: localSx, sy: localSy, rotDeg: 0, flipH: false, flipV: false };
                   }
                 }
               }
@@ -1288,7 +3145,7 @@ async function parsePptxToPages(
               return;
             }
 
-            const applyBoxTransform = (box: { x: number; y: number; w: number; h: number; rotDeg: number; flipH: boolean; flipV: boolean }) => {
+            const applyBoxTransform = (box: { x: number; y: number; w: number; h: number; emuW: number; emuH: number; rotDeg: number; flipH: boolean; flipV: boolean }) => {
               if (!parentTransform) return box;
               return {
                 ...box,
@@ -1299,20 +3156,79 @@ async function parsePptxToPages(
               };
             };
 
+            const scaleHint = parentTransform ? Math.sqrt(Math.max(0.01, Math.abs(parentTransform.sx * parentTransform.sy))) : 1;
+
+            const resolvePlaceholderParents = (el: Element): { layoutPh: Element | null; masterPh: Element | null } => {
+              if (layer !== slideLayer) return { layoutPh: null, masterPh: null };
+              const ph = getDirectPlaceholderInfo(el);
+              if (!ph) return { layoutPh: null, masterPh: null };
+              return {
+                layoutPh: findMatchingPlaceholder(layoutPhList, ph.type, ph.idx),
+                masterPh: findMatchingPlaceholder(masterPhList, ph.type, ph.idx),
+              };
+            };
+
             if (name === 'pic') {
-              const rawBox = getXfrmBox(node);
-              const blip = findFirstByLocalName(node, 'blip');
+              const { layoutPh, masterPh } = resolvePlaceholderParents(node);
+              const rawBox =
+                getRawXfrmBox(node) ||
+                (layoutPh ? getRawXfrmBox(layoutPh) : null) ||
+                (masterPh ? getRawXfrmBox(masterPh) : null);
+              const blipFill = findFirstDirectChild(node, 'blipFill');
+              const blip = findFirstByLocalName(blipFill || node, 'blip');
               const rId = getEmbedRelId(blip);
               const mediaPath = rId ? layer.rels.byId.get(rId) : null;
               if (rawBox && mediaPath) {
                 const box = applyBoxTransform(rawBox);
                 const img = await loadZipImageCached(zip, mediaPath, imageCache);
                 if (img) {
+                  const spPr = getDirectSpPr(node);
+                  const prstGeom = findFirstDirectChild(spPr, 'prstGeom');
+                  const custGeom = findFirstDirectChild(spPr, 'custGeom');
+                  const prst = prstGeom?.getAttribute('prst') || '';
+                  const adj = getAdjustValues(prstGeom);
+
                   ctx.save();
                   ctx.translate(box.x + box.w / 2, box.y + box.h / 2);
                   if (box.rotDeg) ctx.rotate((box.rotDeg * Math.PI) / 180);
                   if (box.flipH || box.flipV) ctx.scale(box.flipH ? -1 : 1, box.flipV ? -1 : 1);
-                  ctx.drawImage(img, -box.w / 2, -box.h / 2, box.w, box.h);
+
+                  applyOuterShadow(spPr);
+
+                  const localBox = { x: -box.w / 2, y: -box.h / 2, w: box.w, h: box.h };
+                  const hasCustomClip = Boolean(custGeom || (prst && prst !== 'rect'));
+                  if (hasCustomClip) {
+                    ctx.save();
+                    let clipEvenOdd = false;
+                    if (custGeom && traceCustomGeomPath(ctx, custGeom, localBox.x, localBox.y, localBox.w, localBox.h, rawBox.emuW, rawBox.emuH)) {
+                      // traced
+                    } else if (prst) {
+                      const info = tracePresetShapePath(ctx, prst, localBox.x, localBox.y, localBox.w, localBox.h, adj);
+                      clipEvenOdd = Boolean(info.evenOdd);
+                    }
+                    ctx.clip(clipEvenOdd ? 'evenodd' : 'nonzero');
+                    drawImageWithSrcRect(ctx, img, localBox.x, localBox.y, localBox.w, localBox.h, blipFill);
+                    ctx.restore();
+                  } else {
+                    drawImageWithSrcRect(ctx, img, localBox.x, localBox.y, localBox.w, localBox.h, blipFill);
+                  }
+                  clearShadow();
+
+                  // Optional image border stroke
+                  const ln = findFirstDirectChild(spPr, 'ln');
+                  if (ln && !findFirstDirectChild(ln, 'noFill')) {
+                    const lnHex = resolveColorNode(findFirstDirectChild(ln, 'solidFill'), themeColors, clrMap, null);
+                    if (lnHex) {
+                      if (custGeom) traceCustomGeomPath(ctx, custGeom, localBox.x, localBox.y, localBox.w, localBox.h, rawBox.emuW, rawBox.emuH);
+                      else tracePresetShapePath(ctx, prst || 'rect', localBox.x, localBox.y, localBox.w, localBox.h, adj);
+                      const lw = Math.max(1, emuToX(Number(ln.getAttribute('w') || 12700)) * scaleHint);
+                      ctx.strokeStyle = lnHex;
+                      ctx.lineWidth = lw;
+                      const dashEl = findFirstDirectChild(ln, 'prstDash');
+                      if (dashEl) ctx.setLineDash(getDashPattern(dashEl.getAttribute('val'), lw));
+                      ctx.stroke();
+                    }
+                  }
                   ctx.restore();
                 }
               }
@@ -1320,50 +3236,93 @@ async function parsePptxToPages(
             }
 
             if (name === 'cxnSp') {
-              const rawBox = getXfrmBox(node);
+              const rawBox = getRawXfrmBox(node);
               if (!rawBox) return;
               const box = applyBoxTransform(rawBox);
-              const spPr = findDirectChildrenByLocalName(node, 'spPr')[0];
-              const ln = spPr ? findDirectChildrenByLocalName(spPr, 'ln')[0] : null;
-              const styleEl = findDirectChildrenByLocalName(node, 'style')[0];
-              const lnRef = styleEl ? findDirectChildrenByLocalName(styleEl, 'lnRef')[0] : null;
-              const lnFill = ln ? findDirectChildrenByLocalName(ln, 'solidFill')[0] : null;
+              const spPr = getDirectSpPr(node);
+              const prstGeom = findFirstDirectChild(spPr, 'prstGeom');
+              const custGeom = findFirstDirectChild(spPr, 'custGeom');
+              const prst = prstGeom?.getAttribute('prst') || 'line';
+              const adj = getAdjustValues(prstGeom);
+              const ln = findFirstDirectChild(spPr, 'ln');
+              if (ln && findFirstDirectChild(ln, 'noFill')) return;
+              const styleEl = findFirstDirectChild(node, 'style');
+              const lnRef = findFirstDirectChild(styleEl, 'lnRef');
+              const lnFill = findFirstDirectChild(ln, 'solidFill');
               const lnHex =
                 resolveColorNode(lnFill, themeColors, clrMap, null) ||
                 (lnRef ? resolveColorNode(lnRef, themeColors, clrMap, null) : null) ||
                 themeColors[clrMap.tx1] ||
                 '#64748B';
-              const lnWidth = Math.max(1.5, Math.min(8, Number(ln?.getAttribute('w') || 12700) / 12700 * 1.5));
+              const rawW = Number(ln?.getAttribute('w') || 12700);
+              const lnWidth = Math.max(1.2, Math.min(18, emuToX(rawW) * scaleHint));
 
               ctx.save();
+              ctx.translate(box.x + box.w / 2, box.y + box.h / 2);
+              if (box.rotDeg) ctx.rotate((box.rotDeg * Math.PI) / 180);
+              if (box.flipH || box.flipV) ctx.scale(box.flipH ? -1 : 1, box.flipV ? -1 : 1);
+
               ctx.strokeStyle = lnHex;
               ctx.lineWidth = lnWidth;
-              ctx.beginPath();
-              const x1 = box.flipH ? box.x + box.w : box.x;
-              const y1 = box.flipV ? box.y + box.h : box.y;
-              const x2 = box.flipH ? box.x : box.x + box.w;
-              const y2 = box.flipV ? box.y : box.y + box.h;
-              ctx.moveTo(x1, y1);
-              ctx.lineTo(x2, y2);
-              ctx.stroke();
+              ctx.lineCap = 'round';
+              const dashEl = findFirstDirectChild(ln, 'prstDash');
+              if (dashEl) ctx.setLineDash(getDashPattern(dashEl.getAttribute('val'), lnWidth));
+
+              const lx = -box.w / 2;
+              const ly = -box.h / 2;
+              if (custGeom && traceCustomGeomPath(ctx, custGeom, lx, ly, box.w, box.h, rawBox.emuW, rawBox.emuH)) {
+                ctx.stroke();
+              } else {
+                tracePresetShapePath(ctx, prst, lx, ly, box.w, box.h, adj);
+                ctx.stroke();
+              }
+
+              ctx.setLineDash([]);
+              const headEnd = findFirstDirectChild(ln, 'headEnd');
+              const tailEnd = findFirstDirectChild(ln, 'tailEnd');
+              drawConnectorMarker(ctx, headEnd, lx, ly, -box.w || -1, -box.h, lnWidth, lnHex);
+              drawConnectorMarker(ctx, tailEnd, lx + box.w, ly + box.h, box.w || 1, box.h, lnWidth, lnHex);
               ctx.restore();
               return;
             }
 
             if (name === 'sp') {
-              if (skipPlaceholders) {
-                const nvSpPr = findDirectChildrenByLocalName(node, 'nvSpPr')[0];
-                const ph = nvSpPr ? findFirstByLocalName(nvSpPr, 'ph') : null;
-                if (ph) return;
-              }
+              if (skipPlaceholders && getDirectPlaceholderInfo(node)) return;
 
-              const rawBox = getXfrmBox(node);
+              const { layoutPh, masterPh } = resolvePlaceholderParents(node);
+              const rawBox =
+                getRawXfrmBox(node) ||
+                (layoutPh ? getRawXfrmBox(layoutPh) : null) ||
+                (masterPh ? getRawXfrmBox(masterPh) : null);
               if (!rawBox) return;
+
               const box = applyBoxTransform(rawBox);
-              const spPr = findDirectChildrenByLocalName(node, 'spPr')[0];
-              const styleEl = findDirectChildrenByLocalName(node, 'style')[0];
-              const prstGeom = spPr ? findDirectChildrenByLocalName(spPr, 'prstGeom')[0] : null;
+              const spPr = getDirectSpPr(node);
+              const layoutSpPr = layoutPh ? getDirectSpPr(layoutPh) : null;
+              const masterSpPr = masterPh ? getDirectSpPr(masterPh) : null;
+              const spPrChain = [spPr, layoutSpPr, masterSpPr].filter((x): x is Element => Boolean(x));
+
+              const styleEl =
+                findFirstDirectChild(node, 'style') ||
+                (layoutPh ? findFirstDirectChild(layoutPh, 'style') : null) ||
+                (masterPh ? findFirstDirectChild(masterPh, 'style') : null);
+
+              let custGeom: Element | null = null;
+              let prstGeom: Element | null = null;
+              for (const sp of spPrChain) {
+                if (!custGeom) custGeom = findFirstDirectChild(sp, 'custGeom');
+                if (!prstGeom) prstGeom = findFirstDirectChild(sp, 'prstGeom');
+                if (custGeom || prstGeom) break;
+              }
               const prst = prstGeom?.getAttribute('prst') || 'rect';
+              const adj = getAdjustValues(prstGeom);
+
+              const tracePath = () => {
+                if (custGeom && traceCustomGeomPath(ctx, custGeom, box.x, box.y, box.w, box.h, rawBox.emuW, rawBox.emuH)) {
+                  return {};
+                }
+                return tracePresetShapePath(ctx, prst, box.x, box.y, box.w, box.h, adj);
+              };
 
               let fillHex: string | null = null;
 
@@ -1375,118 +3334,340 @@ async function parsePptxToPages(
                 ctx.translate(-(box.x + box.w / 2), -(box.y + box.h / 2));
               }
 
-              if (spPr && box.w > 0 && box.h > 0) {
-                const noFill = findDirectChildrenByLocalName(spPr, 'noFill')[0];
-                const solidFill = findDirectChildrenByLocalName(spPr, 'solidFill')[0];
-                const gradFill = findDirectChildrenByLocalName(spPr, 'gradFill')[0];
-                const blipFill = findDirectChildrenByLocalName(spPr, 'blipFill')[0];
+              const isOpenLineShape =
+                prst === 'line' ||
+                prst === 'straightConnector1' ||
+                prst === 'bentConnector2' ||
+                prst === 'bentConnector3' ||
+                prst === 'curvedConnector2' ||
+                prst === 'curvedConnector3' ||
+                prst === 'arc' ||
+                prst === 'leftBracket' ||
+                prst === 'rightBracket';
 
-                if (!noFill) {
-                  if (solidFill) {
-                    fillHex = resolveColorNode(solidFill, themeColors, clrMap, null);
-                    if (fillHex) {
-                      traceShapePath(prst, box.x, box.y, box.w, box.h);
-                      ctx.fillStyle = fillHex;
-                      ctx.fill();
-                    }
-                  } else if (gradFill) {
-                    const grad = buildCanvasGradient(ctx, gradFill, box, themeColors, clrMap);
-                    if (grad) {
-                      traceShapePath(prst, box.x, box.y, box.w, box.h);
-                      ctx.fillStyle = grad;
-                      ctx.fill();
-                      const firstStop = findFirstByLocalName(gradFill, 'gs');
-                      fillHex = resolveColorNode(firstStop, themeColors, clrMap, null);
-                    }
-                  } else if (blipFill) {
-                    const blip = findFirstByLocalName(blipFill, 'blip');
-                    const rId = getEmbedRelId(blip);
-                    const mediaPath = rId ? layer.rels.byId.get(rId) : null;
-                    if (mediaPath) {
-                      const fillImg = await loadZipImageCached(zip, mediaPath, imageCache);
-                      if (fillImg) {
-                        ctx.save();
-                        traceShapePath(prst, box.x, box.y, box.w, box.h);
-                        ctx.clip();
-                        ctx.drawImage(fillImg, box.x, box.y, box.w, box.h);
-                        ctx.restore();
-                      }
-                    }
-                  } else if (styleEl) {
-                    const fillRef = findDirectChildrenByLocalName(styleEl, 'fillRef')[0];
-                    const idxVal = Number(fillRef?.getAttribute('idx') || 0);
-                    if (fillRef && idxVal > 0) {
-                      fillHex = resolveColorNode(fillRef, themeColors, clrMap, null);
-                      if (fillHex) {
-                        traceShapePath(prst, box.x, box.y, box.w, box.h);
-                        ctx.fillStyle = fillHex;
-                        ctx.fill();
-                      }
-                    }
+              if (box.w > 0 || box.h > 0) {
+                // Find first explicit fill declaration across slide -> layout -> master
+                let explicitFill: Element | null = null;
+                let fillSourceLayer: ParsedSlideLayer = layer;
+                for (let i = 0; i < spPrChain.length; i++) {
+                  const sp = spPrChain[i];
+                  const f =
+                    findFirstDirectChild(sp, 'noFill') ||
+                    findFirstDirectChild(sp, 'solidFill') ||
+                    findFirstDirectChild(sp, 'gradFill') ||
+                    findFirstDirectChild(sp, 'blipFill') ||
+                    findFirstDirectChild(sp, 'pattFill');
+                  if (f) {
+                    explicitFill = f;
+                    fillSourceLayer =
+                      sp === layoutSpPr && layoutLayer
+                        ? layoutLayer
+                        : sp === masterSpPr && masterLayer
+                          ? masterLayer
+                          : layer;
+                    break;
                   }
                 }
 
-                const ln = findDirectChildrenByLocalName(spPr, 'ln')[0];
-                const lnNoFill = ln ? findDirectChildrenByLocalName(ln, 'noFill')[0] : null;
+                const useBgFill = node.getAttribute('useBgFill') === '1';
+
+                if (!isOpenLineShape && box.w > 0 && box.h > 0) {
+                  applyOuterShadow(spPr || layoutSpPr || masterSpPr);
+
+                  if (useBgFill) {
+                    tracePath();
+                    ctx.fillStyle = slideBgColor;
+                    ctx.fill();
+                    fillHex = slideBgColor;
+                  } else if (explicitFill) {
+                    if (explicitFill.localName !== 'noFill') {
+                      const res = await paintFillElement(explicitFill, fillSourceLayer, box, tracePath);
+                      if (res.sampleHex) fillHex = res.sampleHex;
+                    }
+                  } else if (styleEl) {
+                    const fillRef = findFirstDirectChild(styleEl, 'fillRef');
+                    const idxVal = Number(fillRef?.getAttribute('idx') || 0);
+                    if (fillRef && idxVal > 0) {
+                      const phClr = resolveColorNode(fillRef, themeColors, clrMap, null);
+                      if (idxVal <= theme.fillStyleLst.length) {
+                        const themeLayer: ParsedSlideLayer = { doc: layer.doc, rels: theme.rels };
+                        const res = await paintFillElement(theme.fillStyleLst[idxVal - 1], themeLayer, box, tracePath, phClr);
+                        if (res.sampleHex) fillHex = res.sampleHex;
+                      } else if (phClr) {
+                        const info = tracePath();
+                        ctx.fillStyle = phClr;
+                        ctx.fill(info && info.evenOdd ? 'evenodd' : 'nonzero');
+                        fillHex = phClr;
+                      }
+                    }
+                  }
+                  clearShadow();
+                }
+
+                // Border / line resolution across slide -> layout -> master -> style lnRef
+                let ln: Element | null = null;
+                for (const sp of spPrChain) {
+                  const candidate = findFirstDirectChild(sp, 'ln');
+                  if (candidate) {
+                    ln = candidate;
+                    break;
+                  }
+                }
+                const lnNoFill = ln ? findFirstDirectChild(ln, 'noFill') : null;
                 if (ln && !lnNoFill) {
-                  const lnFill = findDirectChildrenByLocalName(ln, 'solidFill')[0];
-                  const lnHex = resolveColorNode(lnFill, themeColors, clrMap, null);
+                  const lnSolid = findFirstDirectChild(ln, 'solidFill');
+                  const lnGrad = findFirstDirectChild(ln, 'gradFill');
+                  const lnRef = findFirstDirectChild(styleEl, 'lnRef');
+                  const lnHex =
+                    resolveColorNode(lnSolid, themeColors, clrMap, null) ||
+                    resolveColorNode(findFirstByLocalName(lnGrad, 'gs'), themeColors, clrMap, null) ||
+                    (lnRef && Number(lnRef.getAttribute('idx') || 0) > 0
+                      ? resolveColorNode(lnRef, themeColors, clrMap, null)
+                      : null);
                   if (lnHex) {
-                    traceShapePath(prst, box.x, box.y, box.w, box.h);
+                    tracePath();
+                    const rawW = Number(ln.getAttribute('w') || 12700);
+                    const lw = Math.max(1, Math.min(20, emuToX(rawW) * scaleHint));
                     ctx.strokeStyle = lnHex;
-                    ctx.lineWidth = Math.max(1.5, Math.min(8, Number(ln.getAttribute('w') || 12700) / 12700 * 1.5));
+                    ctx.lineWidth = lw;
+                    const dashEl = findFirstDirectChild(ln, 'prstDash');
+                    if (dashEl) ctx.setLineDash(getDashPattern(dashEl.getAttribute('val'), lw));
                     ctx.stroke();
+                    ctx.setLineDash([]);
+                  }
+                } else if (!ln && styleEl) {
+                  const lnRef = findFirstDirectChild(styleEl, 'lnRef');
+                  const lnIdx = Number(lnRef?.getAttribute('idx') || 0);
+                  if (lnRef && lnIdx > 0 && lnIdx < 1000) {
+                    const phClr = resolveColorNode(lnRef, themeColors, clrMap, null);
+                    const themeLn = lnIdx - 1 < theme.lnStyleLst.length ? theme.lnStyleLst[lnIdx - 1] : null;
+                    const lnHex = phClr || resolveColorNode(findFirstDirectChild(themeLn, 'solidFill'), themeColors, clrMap, null);
+                    if (lnHex) {
+                      tracePath();
+                      const rawW = Number(themeLn?.getAttribute('w') || 12700);
+                      ctx.strokeStyle = lnHex;
+                      ctx.lineWidth = Math.max(1, Math.min(12, emuToX(rawW) * scaleHint));
+                      ctx.stroke();
+                    }
                   }
                 }
               }
 
               if (!skipPlaceholders) {
-                drawShapeText(node, box, fillHex);
+                drawShapeText(node, layoutPh, masterPh, box, fillHex, scaleHint);
               }
               ctx.restore();
               return;
             }
 
             if (name === 'graphicFrame') {
-              const rawBox = getXfrmBox(node);
-              const tbl = findFirstByLocalName(node, 'tbl');
-              if (!rawBox || !tbl) return;
+              const rawBox = getRawXfrmBox(node);
+              if (!rawBox) return;
               const box = applyBoxTransform(rawBox);
+
+              // 1) SmartArt diagrams (pre-rendered drawing*.xml linked in rels)
+              const dgmRelIds = findFirstByLocalName(node, 'relIds');
+              if (dgmRelIds) {
+                const drawingPath = findRelBySuffix(layer.rels, '/diagramDrawing');
+                if (drawingPath) {
+                  const dgmLayer = await loadLayer(drawingPath);
+                  if (dgmLayer) {
+                    ctx.save();
+                    ctx.translate(box.x, box.y);
+                    await renderLayerTree(dgmLayer, false);
+                    ctx.restore();
+                    return;
+                  }
+                }
+              }
+
+              // 2) Embedded Charts (c:chart)
+              const chartRef = findFirstByLocalName(node, 'chart');
+              if (chartRef) {
+                const cRelId = getRelIdAttr(chartRef, 'id');
+                const chartPath = cRelId ? layer.rels.byId.get(cRelId) : null;
+                if (chartPath) {
+                  const chartFile = findZipEntry(zip, chartPath);
+                  if (chartFile) {
+                    try {
+                      const chartDoc = xmlParser.parseFromString(await chartFile.async('text'), 'application/xml');
+                      if (renderEmbeddedChartOnCanvas(ctx, chartDoc, box, theme, clrMap, slideBgColor)) {
+                        return;
+                      }
+                    } catch {
+                      // fall through
+                    }
+                  }
+                }
+              }
+
+              // 3) Tables (a:tbl) with gridCol widths, row heights, merged cells, borders & styles
+              const tbl = findFirstByLocalName(node, 'tbl');
+              if (!tbl) return;
               const trNodes = findDirectChildrenByLocalName(tbl, 'tr');
               if (trNodes.length === 0) return;
 
-              const rowH = box.h / trNodes.length;
+              const tblPr = findFirstDirectChild(tbl, 'tblPr');
+              const firstRowStyle = tblPr?.getAttribute('firstRow') === '1';
+              const bandRowStyle = tblPr?.getAttribute('bandRow') === '1';
+
+              const tblGrid = findFirstDirectChild(tbl, 'tblGrid');
+              const gridCols = tblGrid
+                ? findDirectChildrenByLocalName(tblGrid, 'gridCol').map((gc) => Math.max(1, Number(gc.getAttribute('w') || 1)))
+                : [];
+              const firstRowCells = findDirectChildrenByLocalName(trNodes[0], 'tc').length;
+              const colCount = Math.max(gridCols.length, firstRowCells, 1);
+              const totalGridW = gridCols.reduce((a, b) => a + b, 0);
+              const colWidths =
+                gridCols.length > 0 && totalGridW > 0
+                  ? gridCols.map((w) => (w / totalGridW) * box.w)
+                  : Array.from({ length: colCount }, () => box.w / colCount);
+              const colX: number[] = [];
+              let accX = box.x;
+              for (let i = 0; i < colWidths.length; i++) {
+                colX.push(accX);
+                accX += colWidths[i];
+              }
+
+              const rawRowHeights = trNodes.map((tr) => Math.max(1, Number(tr.getAttribute('h') || 1)));
+              const totalRawH = rawRowHeights.reduce((a, b) => a + b, 0);
+              const rowHeights = rawRowHeights.map((rh) => (rh / totalRawH) * box.h);
+              const rowY: number[] = [];
+              let accY = box.y;
+              for (let i = 0; i < rowHeights.length; i++) {
+                rowY.push(accY);
+                accY += rowHeights[i];
+              }
+
+              const headerFill = themeColors[clrMap.accent1] || themeColors.accent1 || '#1E3A8A';
+              const bandFill = isDarkHex(slideBgColor) ? 'rgba(255,255,255,0.08)' : '#F1F5F9';
+
               for (let rIdx = 0; rIdx < trNodes.length; rIdx++) {
                 const tcNodes = findDirectChildrenByLocalName(trNodes[rIdx], 'tc');
-                const colW = box.w / Math.max(1, tcNodes.length);
                 for (let cIdx = 0; cIdx < tcNodes.length; cIdx++) {
-                  const x = box.x + cIdx * colW;
-                  const y = box.y + rIdx * rowH;
-                  const tcPr = findDirectChildrenByLocalName(tcNodes[cIdx], 'tcPr')[0];
-                  const tcFill = tcPr ? findDirectChildrenByLocalName(tcPr, 'solidFill')[0] : null;
-                  const cellHex =
-                    resolveColorNode(tcFill, themeColors, clrMap, null) ||
-                    (rIdx === 0 ? '#E2E8F0' : '#FFFFFF');
-                  ctx.fillStyle = cellHex;
-                  ctx.fillRect(x, y, colW, rowH);
-                  ctx.strokeStyle = '#94A3B8';
-                  ctx.lineWidth = 1;
-                  ctx.strokeRect(x, y, colW, rowH);
-                  const cellText = (tcNodes[cIdx].textContent || '').replace(/\s+/g, ' ').trim();
-                  if (cellText) {
-                    ctx.save();
+                  const tc = tcNodes[cIdx];
+                  if (tc.getAttribute('hMerge') === '1' || tc.getAttribute('vMerge') === '1') continue;
+                  const gridSpan = Math.max(1, Number(tc.getAttribute('gridSpan') || 1));
+                  const rowSpan = Math.max(1, Number(tc.getAttribute('rowSpan') || 1));
+
+                  const x = colX[cIdx] ?? box.x + (cIdx * box.w) / Math.max(1, colCount);
+                  const y = rowY[rIdx];
+                  let cellW = 0;
+                  for (let s = 0; s < gridSpan && cIdx + s < colWidths.length; s++) cellW += colWidths[cIdx + s];
+                  if (cellW <= 0) cellW = box.w / Math.max(1, colCount);
+                  let cellH = 0;
+                  for (let s = 0; s < rowSpan && rIdx + s < rowHeights.length; s++) cellH += rowHeights[rIdx + s];
+                  if (cellH <= 0) cellH = box.h / trNodes.length;
+
+                  const tcPr = findFirstDirectChild(tc, 'tcPr');
+                  const tcNoFill = findFirstDirectChild(tcPr, 'noFill');
+                  const tcSolid = findFirstDirectChild(tcPr, 'solidFill');
+                  const cellHex = tcNoFill
+                    ? null
+                    : resolveColorNode(tcSolid, themeColors, clrMap, null) ||
+                      (firstRowStyle && rIdx === 0
+                        ? headerFill
+                        : bandRowStyle && rIdx % 2 === 1
+                          ? bandFill
+                          : isDarkHex(slideBgColor)
+                            ? 'rgba(255,255,255,0.04)'
+                            : '#FFFFFF');
+
+                  if (cellHex) {
+                    ctx.fillStyle = cellHex;
+                    ctx.fillRect(x, y, cellW, cellH);
+                  }
+
+                  // Cell borders (lnL, lnR, lnT, lnB)
+                  const defaultBorderCol = isDarkHex(slideBgColor) ? 'rgba(255,255,255,0.22)' : '#CBD5E1';
+                  const drawBorder = (tag: string, x1: number, y1: number, x2: number, y2: number) => {
+                    const bEl = findFirstDirectChild(tcPr, tag);
+                    if (bEl && findFirstDirectChild(bEl, 'noFill')) return;
+                    const bHex =
+                      resolveColorNode(findFirstDirectChild(bEl, 'solidFill'), themeColors, clrMap, null) ||
+                      defaultBorderCol;
+                    ctx.strokeStyle = bHex;
+                    ctx.lineWidth = bEl ? Math.max(0.8, emuToX(Number(bEl.getAttribute('w') || 12700))) : 0.9;
                     ctx.beginPath();
-                    ctx.rect(x + 4, y + 4, colW - 8, rowH - 8);
-                    ctx.clip();
-                    ctx.fillStyle = isDarkHex(cellHex) ? '#F8FAFC' : '#0F172A';
-                    ctx.font = `${rIdx === 0 ? '700' : '400'} 16px "Plus Jakarta Sans", sans-serif`;
-                    ctx.textAlign = 'left';
-                    ctx.textBaseline = 'top';
-                    const lines = wrapTextLines(ctx, cellText, Math.max(20, colW - 16));
-                    lines.forEach((line, lIdx) => {
-                      ctx.fillText(line, x + 8, y + 8 + lIdx * 21);
-                    });
-                    ctx.restore();
+                    ctx.moveTo(x1, y1);
+                    ctx.lineTo(x2, y2);
+                    ctx.stroke();
+                  };
+                  drawBorder('lnT', x, y, x + cellW, y);
+                  drawBorder('lnB', x, y + cellH, x + cellW, y + cellH);
+                  drawBorder('lnL', x, y, x, y + cellH);
+                  drawBorder('lnR', x + cellW, y, x + cellW, y + cellH);
+
+                  // Cell text with real alignment/color/font size
+                  const txBody = findFirstDirectChild(tc, 'txBody');
+                  const cellParas = txBody ? findDirectChildrenByLocalName(txBody, 'p') : [];
+                  if (cellParas.length > 0) {
+                    const vAnchor = tcPr?.getAttribute('anchor') || 'ctr';
+                    const effectiveBg = cellHex || slideBgColor;
+                    const fallbackTextColor = isDarkHex(effectiveBg) ? '#F8FAFC' : '#0F172A';
+                    const renderedLines: Array<{ text: string; font: string; color: string; align: string; lh: number }> = [];
+
+                    for (const cp of cellParas) {
+                      const cpPr = findFirstDirectChild(cp, 'pPr');
+                      const cAlign = cpPr?.getAttribute('algn') || 'l';
+                      let cFontPt = rIdx === 0 ? 13 : 12;
+                      let cBold = firstRowStyle && rIdx === 0;
+                      let cColor = fallbackTextColor;
+                      let txt = '';
+                      for (const r of findDirectChildrenByLocalName(cp, 'r')) {
+                        const tEl = findFirstDirectChild(r, 't');
+                        txt += tEl?.textContent || '';
+                        const rPr = findFirstDirectChild(r, 'rPr');
+                        if (rPr && tEl?.textContent?.trim()) {
+                          const sz = Number(rPr.getAttribute('sz'));
+                          if (Number.isFinite(sz) && sz > 0) cFontPt = sz / 100;
+                          if (rPr.getAttribute('b') === '1') cBold = true;
+                          else if (rPr.getAttribute('b') === '0') cBold = false;
+                          const cRes = resolveColorNode(findFirstDirectChild(rPr, 'solidFill'), themeColors, clrMap, null);
+                          if (cRes) cColor = cRes;
+                        }
+                      }
+                      const clean = txt.trim();
+                      if (!clean) continue;
+                      const px = Math.max(9, Math.min(28, cFontPt * ptScale));
+                      const font = `${cBold ? '700' : '400'} ${px}px ${resolveFontFamily('+mn-lt', theme)}`;
+                      ctx.font = font;
+                      const wrapped = wrapTextLines(ctx, clean, Math.max(16, cellW - 14));
+                      for (const wl of wrapped) {
+                        renderedLines.push({ text: wl, font, color: cColor, align: cAlign, lh: px * 1.24 });
+                      }
+                    }
+
+                    if (renderedLines.length > 0) {
+                      const totH = renderedLines.reduce((a, l) => a + l.lh, 0);
+                      let cy =
+                        vAnchor === 'ctr'
+                          ? y + Math.max(4, (cellH - totH) / 2)
+                          : vAnchor === 'b'
+                            ? y + Math.max(4, cellH - totH - 4)
+                            : y + 5;
+                      ctx.save();
+                      ctx.beginPath();
+                      ctx.rect(x + 2, y + 2, Math.max(1, cellW - 4), Math.max(1, cellH - 4));
+                      ctx.clip();
+                      ctx.textBaseline = 'top';
+                      for (const rl of renderedLines) {
+                        ctx.font = rl.font;
+                        ctx.fillStyle = rl.color;
+                        if (rl.align === 'ctr') {
+                          ctx.textAlign = 'center';
+                          ctx.fillText(rl.text, x + cellW / 2, cy);
+                        } else if (rl.align === 'r') {
+                          ctx.textAlign = 'right';
+                          ctx.fillText(rl.text, x + cellW - 7, cy);
+                        } else {
+                          ctx.textAlign = 'left';
+                          ctx.fillText(rl.text, x + 7, cy);
+                        }
+                        cy += rl.lh;
+                      }
+                      ctx.restore();
+                    }
                   }
                 }
               }
@@ -2199,14 +4380,28 @@ export async function parseProjectDocumentFile(
   }
 
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
-  if (ext === 'ppt' || ext === 'doc') {
+  if (ext === 'doc') {
     throw new Error(
-      `Format .${ext} versi lama belum didukung langsung di browser. Simpan file sebagai .${ext}x atau .pdf lalu unggah kembali.`,
+      `Format .doc versi lama belum didukung langsung di browser. Simpan file sebagai .docx atau .pdf lalu unggah kembali.`,
     );
   }
 
   const buffer = await file.arrayBuffer();
   const cleanTitle = file.name.slice(0, 80) || 'Dokumen Rapat';
+
+  const head = new Uint8Array(buffer.slice(0, 8));
+  const isZipArchive = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
+  const isOle2Binary =
+    head.length >= 4 && head[0] === 0xd0 && head[1] === 0xcf && head[2] === 0x11 && head[3] === 0xe0;
+
+  if (ext === 'ppt') {
+    if (isZipArchive) {
+      return parsePptxToPages(buffer, cleanTitle, onProgress);
+    }
+    throw new Error(
+      'File .ppt (format biner 97–2003) belum bisa dibaca langsung di browser. Di PowerPoint 2013, silakan klik File → Save As → pilih PowerPoint Presentation (.pptx) atau PDF (.pdf), lalu unggah kembali.',
+    );
+  }
 
   if (ext === 'pdf' || file.type === 'application/pdf') {
     return parsePdfToPages(buffer, cleanTitle, onProgress);
@@ -2219,8 +4414,19 @@ export async function parseProjectDocumentFile(
   }
   if (
     ext === 'pptx' ||
-    file.type === 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+    ext === 'pptm' ||
+    ext === 'ppsx' ||
+    ext === 'potx' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.presentationml.slideshow' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.presentationml.template' ||
+    file.type === 'application/vnd.ms-powerpoint.presentation.macroEnabled.12'
   ) {
+    if (isOle2Binary) {
+      throw new Error(
+        'File PowerPoint ini memakai format biner lama atau terenkripsi password. Di PowerPoint 2013, simpan ulang sebagai .pptx tanpa password atau .pdf.',
+      );
+    }
     return parsePptxToPages(buffer, cleanTitle, onProgress);
   }
   if (

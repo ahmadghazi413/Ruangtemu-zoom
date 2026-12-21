@@ -133,7 +133,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         <input
           id={docInputId}
           type="file"
-          accept=".pdf,.docx,.pptx,.xlsx,.xls,.csv,.ppt,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv"
+          accept=".pdf,.docx,.pptx,.pptm,.ppsx,.potx,.xlsx,.xls,.csv,.ppt,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.presentationml.slideshow,application/vnd.openxmlformats-officedocument.presentationml.template,application/vnd.ms-powerpoint.presentation.macroEnabled.12,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv"
           onChange={handleDocChange}
           className="sr-only"
         />

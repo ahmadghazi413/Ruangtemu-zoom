@@ -90,3 +90,77 @@ export async function playUnaryWavAudio(
     });
   });
 }
+
+export const RECORDING_START_SOUND_URL = '/assets/aistudio/start_recording_ziiyou_c0e357cc.wav';
+export const RECORDING_STOP_SOUND_URL = '/assets/aistudio/stop_Recording_fc35d7dc.wav';
+
+const audioBufferCache = new Map<string, Promise<ArrayBuffer | null>>();
+
+function fetchAudioBytes(url: string): Promise<ArrayBuffer | null> {
+  const existing = audioBufferCache.get(url);
+  if (existing) return existing;
+  const pending = fetch(url)
+    .then((res) => (res.ok ? res.arrayBuffer() : null))
+    .catch(() => null);
+  audioBufferCache.set(url, pending);
+  return pending;
+}
+
+/**
+ * Plays a static audio cue (such as start/stop recording WAV) audibly through
+ * the browser and optionally routes a copy into the active recording mixer.
+ */
+export async function playPublicAudioCue(
+  url: string,
+  audioCtx?: AudioContext | null,
+  mixerDest?: MediaStreamAudioDestinationNode | null,
+): Promise<void> {
+  if (audioCtx && mixerDest) {
+    try {
+      const bytes = await fetchAudioBytes(url);
+      if (bytes) {
+        const decoded = await audioCtx.decodeAudioData(bytes.slice(0));
+        const src = audioCtx.createBufferSource();
+        src.buffer = decoded;
+        src.connect(mixerDest);
+        src.start();
+      }
+    } catch {
+      // ignore mixer routing error; regular playback continues below
+    }
+  }
+
+  return new Promise((resolve) => {
+    const audio = new Audio(url);
+    audio.volume = 1;
+    audio.setAttribute('playsinline', 'true');
+    audio.onended = () => resolve();
+    audio.onerror = () => resolve();
+    audio.play().catch(async () => {
+      // Fallback: decode & play through Web Audio destination if available
+      try {
+        const FallbackCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = audioCtx && audioCtx.state !== 'closed' ? audioCtx : new FallbackCtx();
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => undefined);
+        }
+        const bytes = await fetchAudioBytes(url);
+        if (bytes) {
+          const decoded = await ctx.decodeAudioData(bytes.slice(0));
+          const src = ctx.createBufferSource();
+          src.buffer = decoded;
+          src.connect(ctx.destination);
+          src.onended = () => resolve();
+          src.start();
+          return;
+        }
+      } catch {
+        // ignore
+      }
+      resolve();
+    });
+  });
+}
+

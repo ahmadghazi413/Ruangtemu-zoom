@@ -15,6 +15,7 @@ import { isUltraLowRamDevice } from '../utils/deviceTier';
 import {
   MAX_RECORDING_SECONDS,
   RECORDING_RETENTION_MS,
+  buildRecordingFilename,
   deleteStoredRecording,
   loadValidStoredRecordings,
   saveStoredRecording,
@@ -24,6 +25,7 @@ import { tr, type AppLang } from '../utils/i18n';
 
 interface RecordingInputs {
   roomCode: string;
+  meetingTitle?: string;
   localPeerId: string;
   localName: string;
   localCamOn: boolean;
@@ -41,6 +43,7 @@ interface RecordingInputs {
   viewMode: 'gallery' | 'speaker';
   pinnedPeerId: string | null;
   lang?: AppLang;
+  onRecordingStateSound?: (event: 'start' | 'stop') => void;
 }
 
 interface RecorderTile {
@@ -299,6 +302,9 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
   const inputsRef = useRef(inputs);
   inputsRef.current = inputs;
 
+  const recordingsRef = useRef<RecordedClip[]>(recordings);
+  recordingsRef.current = recordings;
+
   const stopHandlerRef = useRef<(() => void) | null>(null);
   const autoStoppedRef = useRef<boolean>(false);
   const rafRef = useRef<number>(0);
@@ -481,10 +487,14 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
     if (reason === 'auto-limit') {
       autoStoppedRef.current = true;
     }
+    const hadActiveRecording = Boolean(stopHandlerRef.current);
     if (stopHandlerRef.current) {
       const fn = stopHandlerRef.current;
       stopHandlerRef.current = null;
       fn();
+    }
+    if (hadActiveRecording) {
+      inputsRef.current.onRecordingStateSound?.('stop');
     }
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
@@ -962,12 +972,17 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
         const createdAt = Date.now();
         const expiresAt = createdAt + RECORDING_RETENTION_MS;
         const durationSec = Math.max(1, Math.round((createdAt - startTimeRef.current) / 1000));
-        const stamp = new Date(createdAt).toISOString().slice(0, 19).replace(/[:T]/g, '-');
         const room = inputsRef.current.roomCode || 'ziiyou';
         const wasAutoStopped = autoStoppedRef.current;
         autoStoppedRef.current = false;
         const clipId = `${createdAt}-${Math.random().toString(36).slice(2, 6)}`;
-        const filename = `rekaman-${room}-${stamp}.${ext}`;
+        const filename = buildRecordingFilename({
+          roomCode: room,
+          meetingTitle: inputsRef.current.meetingTitle,
+          createdAt,
+          ext,
+          existingFilenames: recordingsRef.current.map((r) => r.filename),
+        });
         const clip: RecordedClip = {
           id: clipId,
           roomCode: room,
@@ -1292,6 +1307,7 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
         startTimeRef.current = Date.now();
         setElapsedSec(0);
         setIsRecording(true);
+        inputsRef.current.onRecordingStateSound?.('start');
 
         stopHandlerRef.current = () => {
           if (finalizing) return;
@@ -1516,6 +1532,7 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
         logoRecorder?.start(1000);
       }
       setIsRecording(true);
+      inputsRef.current.onRecordingStateSound?.('start');
 
       timerRef.current = window.setInterval(() => {
         const sec = Math.floor((Date.now() - startTimeRef.current) / 1000);

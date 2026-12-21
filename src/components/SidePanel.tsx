@@ -17,6 +17,8 @@ import {
   LogIn,
   Hand,
   Clock,
+  CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -27,7 +29,13 @@ import type {
 } from '../types';
 import { formatBytes, formatDuration, getInitials } from '../utils/audio';
 import { buildInviteUrl, formatInviteMessage } from '../utils/invite';
-import { formatRemainingRetention } from '../utils/recordingStorage';
+import {
+  buildWatermarkedBaseFilename,
+  formatIndexedDownloadFilename,
+  formatRemainingRetention,
+  getRecordingDownloadCount,
+  incrementRecordingDownloadCount,
+} from '../utils/recordingStorage';
 import { getActiveBrandName, isZiiYouBrandActive } from './ZiiYouLogo';
 import { type AppLang, getDateLocale, tr } from '../utils/i18n';
 
@@ -86,6 +94,8 @@ export const SidePanel: React.FC<SidePanelProps> = ({
   const [noteError, setNoteError] = useState<string | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [logoCheckedById, setLogoCheckedById] = useState<Record<string, boolean>>({});
+  const [downloadedByKey, setDownloadedByKey] = useState<Record<string, boolean>>({});
+  const [downloadCountByKey, setDownloadCountByKey] = useState<Record<string, number>>({});
 
   if (activeTab === 'none') return null;
 
@@ -467,7 +477,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
               <div className="py-12 text-center space-y-1.5">
                 <p className="text-xs font-medium text-slate-700 dark:text-slate-200">{tr(lang, 'Belum ada rekaman', 'No recordings yet')}</p>
                 <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
-                  {tr(lang, 'Klik tombol Record di bilah kontrol bawah untuk merekam rapat menjadi file video MP4.', 'Click the Record button in the bottom toolbar to save your meeting as an MP4 video.')}
+                  {tr(lang, 'Klik tombol Record di bilah kontrol bawah untuk merekam rapat menjadi file video MP4 / WebM.', 'Click the Record button in the bottom toolbar to save your meeting as an MP4 / WebM video.')}
                 </p>
               </div>
             ) : (
@@ -481,9 +491,18 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                 const activeSizeBytes =
                   includeLogo && clip.watermarkedSizeBytes ? clip.watermarkedSizeBytes : clip.sizeBytes;
                 const brandSlug = isZiiYouBrandActive() ? 'ziiyou' : 'rapatonline';
-                const downloadFilename = includeLogo
-                  ? clip.filename.replace(/(\.[^.]+)$/, `-${brandSlug}$1`)
-                  : clip.filename;
+                const dlKey = `${clip.id}:${includeLogo ? 'wm' : 'clean'}`;
+                const baseDownloadFilename = buildWatermarkedBaseFilename(
+                  clip.filename,
+                  includeLogo,
+                  brandSlug,
+                );
+                const priorCount =
+                  downloadCountByKey[dlKey] ?? getRecordingDownloadCount(dlKey);
+                const downloadFilename = formatIndexedDownloadFilename(
+                  baseDownloadFilename,
+                  priorCount,
+                );
 
                 return (
                 <div key={clip.id} className="rounded-lg bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 overflow-hidden">
@@ -526,24 +545,55 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                       </label>
                     )}
 
-                    <div className="flex items-center gap-2">
-                      <a
-                        href={activeUrl}
-                        download={downloadFilename}
-                        className="flex-1 h-8 px-3 rounded bg-[#10B981] hover:bg-[#059669] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>{isMp4 ? tr(lang, 'Unduh MP4', 'Download MP4') : tr(lang, 'Unduh WebM', 'Download WebM')}</span>
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteRecording(clip.id)}
-                        aria-label={tr(lang, 'Hapus rekaman', 'Delete recording')}
-                        className="h-8 w-8 rounded bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/50 border border-slate-200 dark:border-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-red-400 flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    {(() => {
+                      const isDownloaded = Boolean(downloadedByKey[dlKey]);
+                      const triggerDownload = () => {
+                        const nextCount = incrementRecordingDownloadCount(dlKey);
+                        setDownloadCountByKey((prev) => ({ ...prev, [dlKey]: nextCount }));
+                        setDownloadedByKey((prev) => ({ ...prev, [dlKey]: true }));
+                      };
+                      return (
+                        <div className="flex items-center gap-2">
+                          {isDownloaded ? (
+                            <>
+                              <div className="flex-1 h-8 px-2.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 min-w-0">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span className="truncate">{tr(lang, 'Download sudah berhasil', 'Download succeeded')}</span>
+                              </div>
+                              <a
+                                href={activeUrl}
+                                download={downloadFilename}
+                                onClick={triggerDownload}
+                                title={tr(lang, 'Ulangi download', 'Download again')}
+                                aria-label={tr(lang, 'Ulangi download', 'Download again')}
+                                className="h-8 px-2.5 rounded bg-[#10B981] hover:bg-[#059669] text-white text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors shrink-0"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <Download className="w-3 h-3" />
+                              </a>
+                            </>
+                          ) : (
+                            <a
+                              href={activeUrl}
+                              download={downloadFilename}
+                              onClick={triggerDownload}
+                              className="flex-1 h-8 px-3 rounded bg-[#10B981] hover:bg-[#059669] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>{isMp4 ? tr(lang, 'Unduh MP4', 'Download MP4') : tr(lang, 'Unduh WebM', 'Download WebM')}</span>
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onDeleteRecording(clip.id)}
+                            aria-label={tr(lang, 'Hapus rekaman', 'Delete recording')}
+                            className="h-8 w-8 rounded bg-white dark:bg-zinc-900 hover:bg-red-50 dark:hover:bg-red-950/50 border border-slate-200 dark:border-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-red-400 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
                 );

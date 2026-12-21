@@ -309,6 +309,59 @@
         }
       },
       "required": ["enabled", "url", "apiKey", "apiSecret", "updatedAt"]
+    },
+    "AppDownloadsConfig": {
+      "title": "AppDownloadsConfig",
+      "description": "Pengaturan link unduhan aplikasi desktop Windows (.exe) dan Android (.apk) Zii You!.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Status aktif menu download di headbar utama."
+        },
+        "windowsUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "URL tautan unduhan file instalasi Windows (.exe)."
+        },
+        "windowsVersion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Label versi rilis Windows (misal v1.0.0 atau Terbaru)."
+        },
+        "windowsFileSize": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Perkiraan ukuran file Windows (misal ~65 MB)."
+        },
+        "androidUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "URL tautan unduhan file APK Android."
+        },
+        "androidVersion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Label versi rilis Android (misal v1.0.0 atau Terbaru)."
+        },
+        "androidFileSize": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Perkiraan ukuran file Android (misal ~25 MB)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan konfigurasi (server timestamp)."
+        }
+      },
+      "required": ["enabled", "windowsUrl", "windowsVersion", "windowsFileSize", "androidUrl", "androidVersion", "androidFileSize", "updatedAt"]
     }
   },
   "firestore": {
@@ -326,7 +379,7 @@
     },
     "/appSettings/{settingId}": {
       "schema": { "$ref": "#/entities/DomainTransitionConfig" },
-      "description": "Konfigurasi publik non-PII aplikasi (transisi domain dan pengumuman website) yang hanya dapat diubah oleh Admin."
+      "description": "Konfigurasi publik non-PII aplikasi (transisi domain, pengumuman website, dan tautan unduhan Windows/Android) yang hanya dapat diubah oleh Admin."
     },
     "/turnSettings/{settingId}": {
       "schema": { "$ref": "#/entities/TurnServerConfig" },

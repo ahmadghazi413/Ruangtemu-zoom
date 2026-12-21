@@ -24,6 +24,7 @@ interface VideoTileProps {
   audioOutputId?: string;
   iceConnectionState?: RTCIceConnectionState;
   raiseNameTag?: boolean;
+  muteVideoAudio?: boolean;
   lang?: AppLang;
 }
 
@@ -45,6 +46,7 @@ export const VideoTile: React.FC<VideoTileProps> = ({
   audioOutputId = '',
   iceConnectionState,
   raiseNameTag = false,
+  muteVideoAudio = false,
   lang = 'id',
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -95,14 +97,34 @@ export const VideoTile: React.FC<VideoTileProps> = ({
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
+    let cleanupUnlock: (() => void) | null = null;
     if (stream) {
-      if (el.srcObject !== stream || (hasLiveVideo && el.videoWidth === 0)) {
+      if (el.srcObject !== stream) {
         el.srcObject = stream;
       }
-      el.play().catch(() => undefined);
+      if (el.paused || (hasLiveVideo && el.videoWidth === 0)) {
+        el.play().catch(() => {
+          const retryPlay = () => {
+            window.removeEventListener('pointerdown', retryPlay);
+            window.removeEventListener('keydown', retryPlay);
+            if (videoRef.current === el && el.srcObject) {
+              void el.play().catch(() => undefined);
+            }
+          };
+          window.addEventListener('pointerdown', retryPlay, { passive: true });
+          window.addEventListener('keydown', retryPlay, { passive: true });
+          cleanupUnlock = () => {
+            window.removeEventListener('pointerdown', retryPlay);
+            window.removeEventListener('keydown', retryPlay);
+          };
+        });
+      }
     } else {
       el.srcObject = null;
     }
+    return () => {
+      cleanupUnlock?.();
+    };
   }, [stream, camOn, hasLiveVideo, mediaRevision, trackRevision, forcedAspect]);
 
   useEffect(() => {
@@ -129,7 +151,7 @@ export const VideoTile: React.FC<VideoTileProps> = ({
               ref={videoRef}
               autoPlay
               playsInline
-              muted={isLocal}
+              muted={isLocal || muteVideoAudio}
               className={`w-full h-full object-cover ${isLocal && mirrorSelfView ? 'scale-x-[-1]' : ''}`}
             />
           </div>
@@ -139,7 +161,7 @@ export const VideoTile: React.FC<VideoTileProps> = ({
           ref={videoRef}
           autoPlay
           playsInline
-          muted={isLocal}
+          muted={isLocal || muteVideoAudio}
           className={`w-full h-full object-contain ${isLocal && mirrorSelfView ? 'scale-x-[-1]' : ''} ${
             hasLiveVideo ? 'opacity-100' : 'opacity-0 pointer-events-none absolute inset-0'
           }`}

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Video,
   VideoOff,
@@ -30,6 +30,12 @@ import {
   Mail,
   Globe,
   CheckCircle2,
+  CloudUpload,
+  ExternalLink,
+  Loader2,
+  Info,
+  HelpCircle,
+  Menu,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { useAudioLevel } from '../hooks/useAudioLevel';
@@ -45,6 +51,12 @@ import type {
 } from '../types';
 import { BackgroundModal } from './BackgroundModal';
 import { AdminModal } from './AdminModal';
+import {
+  INFO_PAGE_HASH,
+  InfoSubPage,
+  parseInfoPageFromHash,
+  type InfoPageKey,
+} from './InfoSubPage';
 import type { DomainTransitionPreviewMode } from './DomainTransitionOverlay';
 import { ZiiYouLogo, getActiveBrandName, isZiiYouBrandActive } from './ZiiYouLogo';
 import { PoweredByBadge } from './PoweredByBadge';
@@ -56,6 +68,12 @@ import {
   getRecordingDownloadCount,
   incrementRecordingDownloadCount,
 } from '../utils/recordingStorage';
+import {
+  TARGET_DRIVE_EMAIL,
+  connectGoogleDrive,
+  hasValidDriveToken,
+  uploadRecordingToDrive,
+} from '../utils/googleDrive';
 import {
   ROOM_CODE_PREFIX,
   buildInviteUrl,
@@ -272,9 +290,61 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
   const [logoCheckedById, setLogoCheckedById] = useState<Record<string, boolean>>({});
   const [downloadedByKey, setDownloadedByKey] = useState<Record<string, boolean>>({});
   const [downloadCountByKey, setDownloadCountByKey] = useState<Record<string, number>>({});
+  const [driveUploadByKey, setDriveUploadByKey] = useState<
+    Record<string, { progress: number; uploading: boolean; url?: string; error?: string }>
+  >({});
   const [newNameError, setNewNameError] = useState<string | null>(null);
   const [joinNameError, setJoinNameError] = useState<string | null>(null);
   const [mediaHealthIssue, setMediaHealthIssue] = useState(false);
+  const [activeInfoPage, setActiveInfoPage] = useState<InfoPageKey | null>(() => {
+    if (typeof window === 'undefined' || incomingInvite || roomError) return null;
+    return parseInfoPageFromHash(window.location.hash);
+  });
+  const [mobileInfoMenuOpen, setMobileInfoMenuOpen] = useState(false);
+  const mobileInfoMenuRef = useRef<HTMLDivElement | null>(null);
+  const scheduledMeetings = useMemo(
+    () => meetings.filter((m) => m.status === 'scheduled'),
+    [meetings],
+  );
+
+  const navigateInfoPage = (page: InfoPageKey | null) => {
+    setMobileInfoMenuOpen(false);
+    setActiveInfoPage(page);
+    if (typeof window !== 'undefined') {
+      const nextHash = page ? INFO_PAGE_HASH[page] : '';
+      const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
+      if (window.location.hash !== nextHash) {
+        window.history.pushState(null, '', nextUrl);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onHashChange = () => {
+      setActiveInfoPage(parseInfoPageFromHash(window.location.hash));
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    if (!mobileInfoMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (mobileInfoMenuRef.current && !mobileInfoMenuRef.current.contains(e.target as Node)) {
+        setMobileInfoMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileInfoMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mobileInfoMenuOpen]);
 
   const isAdminUser = user?.email === 'ahmadghazi413@gmail.com';
 
@@ -391,7 +461,10 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     const el = videoRef.current;
     if (!el) return;
     if (localStream && camOn) {
-      el.srcObject = localStream;
+      if (el.srcObject !== localStream) {
+        el.srcObject = localStream;
+      }
+      el.play().catch(() => undefined);
     } else {
       el.srcObject = null;
     }
@@ -425,6 +498,31 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     }
   };
 
+  const copyTextWithFallback = async (value: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch {
+      // fall through to textarea fallback
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
   const handleCopyMeetingShare = async (m: MeetingRecord) => {
     const url = buildInviteUrl({
       roomCode: m.roomCode,
@@ -441,12 +539,9 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
       url,
       lang,
     });
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyTextWithFallback(text)) {
       setCopiedId(m.id);
       setTimeout(() => setCopiedId((prev) => (prev === m.id ? null : prev)), 2000);
-    } catch {
-      // ignore
     }
   };
 
@@ -806,33 +901,82 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
     <div className="flex-1 min-h-0 bg-[#F8FAFC] dark:bg-[#09090B] text-slate-900 dark:text-slate-100 flex flex-col overflow-y-auto transition-colors duration-200">
       <header className="w-full border-b border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0 transition-colors">
         <div className="max-w-[1060px] mx-auto px-3 sm:px-6 h-13 sm:h-15 short-landscape:h-11 flex items-center justify-between gap-2 sm:gap-3">
-          <ZiiYouLogo
-            className="w-6 h-6 sm:w-8 sm:h-8 short-landscape:w-6 short-landscape:h-6 shrink-0"
-            showWordmark
-            size="responsive"
-          />
+          <button
+            type="button"
+            onClick={() => navigateInfoPage(null)}
+            className="inline-flex items-center shrink-0 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6D5CE7] rounded-lg"
+            aria-label={tr(lang, 'Kembali ke Beranda Zii You!', 'Back to Zii You! Home')}
+          >
+            <ZiiYouLogo
+              className="w-6 h-6 sm:w-8 sm:h-8 short-landscape:w-6 short-landscape:h-6 shrink-0"
+              showWordmark
+              size="responsive"
+            />
+          </button>
 
-          <nav className="hidden lg:flex items-center gap-5 text-xs font-medium text-slate-600 dark:text-zinc-300">
+          <nav
+            aria-label={tr(lang, 'Navigasi utama', 'Main navigation')}
+            className="hidden sm:flex items-center gap-3.5 lg:gap-5 text-xs font-medium text-slate-600 dark:text-zinc-300"
+          >
             <button
               type="button"
               onClick={() => openModal('new')}
-              className="hover:text-[#6D5CE7] dark:hover:text-[#9D8DF1] transition-colors whitespace-nowrap cursor-pointer"
+              className="hidden lg:inline-block hover:text-[#6D5CE7] dark:hover:text-[#9D8DF1] transition-colors whitespace-nowrap cursor-pointer"
             >
               {tr(lang, 'Rapat Baru', 'New Meeting')}
             </button>
             <button
               type="button"
               onClick={() => openModal('join')}
-              className="hover:text-[#0D9488] dark:hover:text-[#2DD4BF] transition-colors whitespace-nowrap cursor-pointer"
+              className="hidden lg:inline-block hover:text-[#0D9488] dark:hover:text-[#2DD4BF] transition-colors whitespace-nowrap cursor-pointer"
             >
               {tr(lang, 'Gabung Ruang', 'Join Room')}
             </button>
             <button
               type="button"
               onClick={() => openModal('schedule')}
-              className="hover:text-[#6D5CE7] dark:hover:text-[#9D8DF1] transition-colors whitespace-nowrap cursor-pointer"
+              className="hidden lg:inline-block hover:text-[#6D5CE7] dark:hover:text-[#9D8DF1] transition-colors whitespace-nowrap cursor-pointer"
             >
               {tr(lang, 'Jadwalkan', 'Schedule')}
+            </button>
+            <span aria-hidden="true" className="hidden lg:inline-block h-3.5 w-px bg-slate-200 dark:bg-zinc-800" />
+            <button
+              type="button"
+              onClick={() => navigateInfoPage('about')}
+              aria-current={activeInfoPage === 'about' ? 'page' : undefined}
+              className={`transition-colors whitespace-nowrap cursor-pointer ${
+                activeInfoPage === 'about'
+                  ? 'text-[#6D5CE7] dark:text-[#A78BFA] font-semibold'
+                  : 'hover:text-[#6D5CE7] dark:hover:text-[#A78BFA]'
+              }`}
+            >
+              <span className="lg:hidden">{tr(lang, 'Tentang', 'About')}</span>
+              <span className="hidden lg:inline">{tr(lang, 'Tentang ZiiYou!', 'About ZiiYou!')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateInfoPage('faq')}
+              aria-current={activeInfoPage === 'faq' ? 'page' : undefined}
+              className={`transition-colors whitespace-nowrap cursor-pointer ${
+                activeInfoPage === 'faq'
+                  ? 'text-[#10B981] font-semibold'
+                  : 'hover:text-[#10B981]'
+              }`}
+            >
+              FAQ
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateInfoPage('contact')}
+              aria-current={activeInfoPage === 'contact' ? 'page' : undefined}
+              className={`transition-colors whitespace-nowrap cursor-pointer ${
+                activeInfoPage === 'contact'
+                  ? 'text-[#EA580C] font-semibold'
+                  : 'hover:text-[#EA580C]'
+              }`}
+            >
+              <span className="lg:hidden">{tr(lang, 'Support', 'Support')}</span>
+              <span className="hidden lg:inline">{tr(lang, 'Kontak Support', 'Contact Support')}</span>
             </button>
           </nav>
 
@@ -963,8 +1107,24 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
         </div>
       )}
 
-      {/* Main Home Canvas */}
-      <main className="flex-1 flex flex-col justify-center px-3 sm:px-6 py-2 sm:py-6 short-landscape:py-1 min-h-0 overflow-y-auto sm:overflow-visible">
+      {/* Main Home Canvas or Dedicated Info Sub-page */}
+      <main
+        className={`flex-1 flex flex-col px-3 sm:px-6 min-h-0 overflow-y-auto ${
+          activeInfoPage
+            ? 'justify-start py-2 sm:py-4'
+            : 'justify-center py-2 sm:py-6 short-landscape:py-1 sm:overflow-visible'
+        }`}
+      >
+        {activeInfoPage ? (
+          <InfoSubPage
+            page={activeInfoPage}
+            lang={lang}
+            onNavigate={navigateInfoPage}
+            onStartNewMeeting={() => openModal('new')}
+            onJoinMeeting={() => openModal('join')}
+            onCopyText={copyTextWithFallback}
+          />
+        ) : (
         <div className="w-full max-w-[980px] mx-auto grid grid-cols-1 landscape:grid-cols-12 lg:grid-cols-12 gap-3 sm:gap-6 lg:gap-10 items-center">
           {/* Left: 4-Box Grid */}
           <section
@@ -1119,7 +1279,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                 <span className="text-[11px] sm:text-xs text-slate-500 dark:text-zinc-400 tabular-nums shrink-0">
                   {meetingsLoading
                     ? tr(lang, 'Memuat...', 'Loading...')
-                    : `${meetings.length} ${tr(lang, 'ruang', meetings.length === 1 ? 'room' : 'rooms')}`}
+                    : `${scheduledMeetings.length} ${tr(lang, 'ruang', scheduledMeetings.length === 1 ? 'room' : 'rooms')}`}
                 </span>
               </div>
 
@@ -1132,7 +1292,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                     />
                   ))}
                 </div>
-              ) : meetings.length === 0 ? (
+              ) : scheduledMeetings.length === 0 ? (
                 <div className="rounded-xl bg-slate-50 dark:bg-zinc-950/60 border border-slate-200 dark:border-zinc-800 p-3 sm:p-5 text-center space-y-2 my-auto">
                   <p className="text-[11px] sm:text-xs text-slate-600 dark:text-zinc-400">
                     {tr(
@@ -1152,19 +1312,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                 </div>
               ) : (
                 <div className="space-y-1.5 sm:space-y-2 max-h-[140px] sm:max-h-[270px] short-landscape:max-h-[140px] overflow-y-auto pr-1">
-                  {meetings.slice(0, 10).map((m) => {
-                    const statusLabel =
-                      m.status === 'scheduled'
-                        ? tr(lang, 'Terjadwal', 'Scheduled')
-                        : m.status === 'active'
-                          ? tr(lang, 'Aktif', 'Active')
-                          : tr(lang, 'Selesai', 'Ended');
-                    const statusColor =
-                      m.status === 'scheduled'
-                        ? 'text-[#6D5CE7] dark:text-[#A78BFA]'
-                        : m.status === 'active'
-                          ? 'text-[#0D9488] dark:text-[#2DD4BF]'
-                          : 'text-slate-400 dark:text-zinc-500';
+                  {scheduledMeetings.slice(0, 10).map((m) => {
                     return (
                       <div
                         key={m.id}
@@ -1173,8 +1321,8 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                         <div className="min-w-0 space-y-0.5">
                           <div className="flex items-center gap-2">
                             <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">{m.title}</p>
-                            <span className={`text-[11px] font-semibold shrink-0 ${statusColor}`}>
-                              {statusLabel}
+                            <span className="text-[11px] font-semibold shrink-0 text-[#6D5CE7] dark:text-[#A78BFA]">
+                              {tr(lang, 'Terjadwal', 'Scheduled')}
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 dark:text-zinc-400">
@@ -1216,9 +1364,7 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                             title={tr(lang, 'Masuk ke ruang ini', 'Enter this room')}
                             className="h-8 px-2.5 sm:px-3 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-white text-xs font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
                           >
-                            <span>
-                              {m.status === 'scheduled' ? tr(lang, 'Mulai', 'Start') : tr(lang, 'Buka', 'Open')}
-                            </span>
+                            <span>{tr(lang, 'Mulai', 'Start')}</span>
                             <ArrowUpRight className="w-3.5 h-3.5" />
                           </button>
 
@@ -1239,61 +1385,119 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
             </div>
           </section>
         </div>
+        )}
       </main>
 
-      {/* Bottom-Right Language Switcher (EN <-> ID) & Day/Night Theme Toggle just above Footer */}
+      {/* Language/Theme Controls & Mobile Hamburger Menu just above Footer */}
       <div className="w-full px-3 sm:px-6 pb-2 short-landscape:pb-1 shrink-0">
         <div className="max-w-[1060px] mx-auto flex justify-end items-center gap-2">
-          {onToggleLang && (
+
+          <div className="flex items-center gap-2 ml-auto">
+            {onToggleLang && (
+              <button
+                type="button"
+                onClick={onToggleLang}
+                aria-label={lang === 'id' ? 'Switch language to English' : 'Ganti bahasa ke Indonesia'}
+                title={lang === 'id' ? 'Switch to English (EN)' : 'Ganti ke Bahasa Indonesia (ID)'}
+                className="h-8 px-2.5 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-xs inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-700 dark:text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Globe className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#A78BFA]" />
+                <span>{lang === 'id' ? 'EN' : 'ID'}</span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={onToggleLang}
-              aria-label={lang === 'id' ? 'Switch language to English' : 'Ganti bahasa ke Indonesia'}
-              title={lang === 'id' ? 'Switch to English (EN)' : 'Ganti ke Bahasa Indonesia (ID)'}
-              className="h-8 px-2.5 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-xs inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-700 dark:text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Globe className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#A78BFA]" />
-              <span>{lang === 'id' ? 'EN' : 'ID'}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            aria-label={
-              theme === 'dark'
-                ? tr(lang, 'Ubah ke latar putih (siang hari)', 'Switch to light background (day mode)')
-                : tr(lang, 'Ubah ke latar hitam (malam hari)', 'Switch to dark background (night mode)')
-            }
-            title={
-              theme === 'dark'
-                ? tr(lang, 'Mode Siang (Latar Putih)', 'Day Mode (Light Background)')
-                : tr(lang, 'Mode Malam (Latar Hitam)', 'Night Mode (Dark Background)')
-            }
-            className="h-8 px-2 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-xs inline-flex items-center gap-1.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <span
-              className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
-                theme === 'light'
-                  ? 'bg-amber-100 text-amber-600'
-                  : 'text-zinc-500'
-              }`}
-            >
-              <Sun className="w-3.5 h-3.5" />
-            </span>
-            <span
-              className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
+              onClick={onToggleTheme}
+              aria-label={
                 theme === 'dark'
-                  ? 'bg-[#6D5CE7] text-white'
-                  : 'text-slate-400'
-              }`}
+                  ? tr(lang, 'Ubah ke latar putih (siang hari)', 'Switch to light background (day mode)')
+                  : tr(lang, 'Ubah ke latar hitam (malam hari)', 'Switch to dark background (night mode)')
+              }
+              title={
+                theme === 'dark'
+                  ? tr(lang, 'Mode Siang (Latar Putih)', 'Day Mode (Light Background)')
+                  : tr(lang, 'Mode Malam (Latar Hitam)', 'Night Mode (Dark Background)')
+              }
+              className="h-8 px-2 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-xs inline-flex items-center gap-1.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
             >
-              <Moon className="w-3.5 h-3.5" />
-            </span>
-            <span className="pr-1.5 text-slate-700 dark:text-zinc-200">
-              {theme === 'dark' ? tr(lang, 'Malam', 'Night') : tr(lang, 'Siang', 'Day')}
-            </span>
-          </button>
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
+                  theme === 'light'
+                    ? 'bg-amber-100 text-amber-600'
+                    : 'text-zinc-500'
+                }`}
+              >
+                <Sun className="w-3.5 h-3.5" />
+              </span>
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
+                  theme === 'dark'
+                    ? 'bg-[#6D5CE7] text-white'
+                    : 'text-slate-400'
+                }`}
+              >
+                <Moon className="w-3.5 h-3.5" />
+              </span>
+              <span className="pr-1.5 text-slate-700 dark:text-zinc-200">
+                {theme === 'dark' ? tr(lang, 'Malam', 'Night') : tr(lang, 'Siang', 'Day')}
+              </span>
+            </button>
+
+            {/* Mobile Hamburger Menu expanding upward on the right */}
+            <div ref={mobileInfoMenuRef} className="relative sm:hidden">
+              {mobileInfoMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label={tr(lang, 'Menu Informasi ZiiYou!', 'ZiiYou! Info Menu')}
+                  className="absolute bottom-full right-0 mb-2 z-40 flex flex-col items-end gap-1.5"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => navigateInfoPage('about')}
+                    className="h-9 px-3 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-lg inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-zinc-100 whitespace-nowrap cursor-pointer"
+                  >
+                    <Info className="w-3.5 h-3.5 text-[#6D5CE7] dark:text-[#A78BFA]" />
+                    <span>{tr(lang, 'Tentang ZiiYou!', 'About ZiiYou!')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => navigateInfoPage('faq')}
+                    className="h-9 px-3 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-lg inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-zinc-100 whitespace-nowrap cursor-pointer"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5 text-[#10B981]" />
+                    <span>FAQ</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => navigateInfoPage('contact')}
+                    className="h-9 px-3 rounded-full border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 shadow-lg inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-zinc-100 whitespace-nowrap cursor-pointer"
+                  >
+                    <Mail className="w-3.5 h-3.5 text-[#EA580C]" />
+                    <span>{tr(lang, 'Kontak Support', 'Contact Support')}</span>
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setMobileInfoMenuOpen((prev) => !prev)}
+                aria-expanded={mobileInfoMenuOpen}
+                aria-label={tr(lang, 'Menu Bantuan & Informasi', 'Help & Info Menu')}
+                title={tr(lang, 'Menu Bantuan & Informasi', 'Help & Info Menu')}
+                className={`h-8 w-8 rounded-full border shadow-xs inline-flex items-center justify-center transition-colors cursor-pointer ${
+                  mobileInfoMenuOpen
+                    ? 'border-[#6D5CE7] bg-[#6D5CE7] text-white'
+                    : 'border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200'
+                }`}
+              >
+                {mobileInfoMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1763,21 +1967,21 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                         <p className="font-semibold text-slate-900 dark:text-slate-100">
                           {tr(
                             lang,
-                            'Penyimpanan Sementara 24 Jam (Auto-Cut Maksimal 30 Menit)',
-                            '24-Hour Temporary Storage (Auto-Cut at 30 Minutes)',
+                            'Penyimpanan Sementara 24 Jam (Auto-Cut Maksimal 60 Menit)',
+                            '24-Hour Temporary Storage (Auto-Cut at 60 Minutes)',
                           )}
                         </p>
                         <p className="text-[11px] text-slate-600 dark:text-zinc-300">
                           {user?.email
                             ? tr(
                                 lang,
-                                `Pemberitahuan dari ${getActiveBrandName()} untuk ${user.email}: rekaman rapat tetap disimpan selama 24 jam meski Anda langsung keluar rapat atau rekaman berhenti otomatis di menit ke-30. Mohon segera unduh sebelum kedaluwarsa.`,
-                                `Notice from ${getActiveBrandName()} for ${user.email}: meeting recordings are kept for 24 hours even if you leave immediately or recording stops automatically at 30 minutes. Please download before expiry.`,
+                                `Pemberitahuan dari ${getActiveBrandName()} untuk ${user.email}: rekaman rapat tetap disimpan selama 24 jam meski Anda langsung keluar rapat atau rekaman berhenti otomatis di menit ke-60. Mohon segera unduh atau simpan ke Google Drive sebelum kedaluwarsa.`,
+                                `Notice from ${getActiveBrandName()} for ${user.email}: meeting recordings are kept for 24 hours even if you leave immediately or recording stops automatically at 60 minutes. Please download or save to Google Drive before expiry.`,
                               )
                             : tr(
                                 lang,
-                                'Rekaman disimpan di browser perangkat ini selama maksimal 24 jam (batas rekam otomatis 30 menit). Segera unduh file sebelum masa berlaku habis.',
-                                'Recordings are saved in this browser for up to 24 hours (30-minute auto-cutoff). Download your file before it expires.',
+                                'Rekaman disimpan di browser perangkat ini selama maksimal 24 jam (batas rekam otomatis 60 menit). Segera unduh file atau simpan ke Google Drive sebelum masa berlaku habis.',
+                                'Recordings are saved in this browser for up to 24 hours (60-minute auto-cutoff). Download or save to Google Drive before it expires.',
                               )}
                         </p>
                       </div>
@@ -1893,8 +2097,8 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                                 <p className="text-[11px] text-amber-700 dark:text-amber-300">
                                   {tr(
                                     lang,
-                                    'Dihentikan otomatis karena mencapai batas maksimal rekam 30 menit.',
-                                    'Automatically stopped after reaching the 30-minute recording limit.',
+                                    'Dihentikan otomatis karena mencapai batas maksimal rekam 60 menit.',
+                                    'Automatically stopped after reaching the 60-minute recording limit.',
                                   )}
                                 </p>
                               )}
@@ -1969,6 +2173,129 @@ export const PreJoinLobby: React.FC<PreJoinLobbyProps> = ({
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                     </button>
+                                  </div>
+                                );
+                              })()}
+
+                              {(() => {
+                                const upState = driveUploadByKey[dlKey];
+                                const handleUploadToDrive = async () => {
+                                  setDriveUploadByKey((prev) => ({
+                                    ...prev,
+                                    [dlKey]: { progress: 0, uploading: true },
+                                  }));
+                                  try {
+                                    if (!hasValidDriveToken()) {
+                                      await connectGoogleDrive(TARGET_DRIVE_EMAIL);
+                                    }
+                                    const blobResp = await fetch(activeUrl);
+                                    if (!blobResp.ok) {
+                                      throw new Error(tr(lang, 'Gagal membaca file rekaman lokal.', 'Failed to read local recording file.'));
+                                    }
+                                    const blob = await blobResp.blob();
+                                    if (!blob || blob.size === 0) {
+                                      throw new Error(tr(lang, 'File rekaman kosong atau sudah kedaluwarsa.', 'Recording file is empty or expired.'));
+                                    }
+                                    const uploaded = await uploadRecordingToDrive({
+                                      blob,
+                                      filename: baseDownloadFilename,
+                                      mimeType: clip.mimeType || blob.type,
+                                      createdAt: clip.createdAt,
+                                      roomCode: clip.roomCode,
+                                      durationSec: clip.durationSec,
+                                      onProgress: (pct) => {
+                                        setDriveUploadByKey((prev) => ({
+                                          ...prev,
+                                          [dlKey]: {
+                                            progress: pct,
+                                            uploading: true,
+                                          },
+                                        }));
+                                      },
+                                    });
+                                    setDriveUploadByKey((prev) => ({
+                                      ...prev,
+                                      [dlKey]: {
+                                        progress: 100,
+                                        uploading: false,
+                                        url: uploaded.webViewLink,
+                                      },
+                                    }));
+                                  } catch (err) {
+                                    setDriveUploadByKey((prev) => ({
+                                      ...prev,
+                                      [dlKey]: {
+                                        progress: 0,
+                                        uploading: false,
+                                        error:
+                                          err instanceof Error
+                                            ? err.message
+                                            : tr(lang, 'Gagal mengunggah ke Google Drive.', 'Failed to upload to Google Drive.'),
+                                      },
+                                    }));
+                                  }
+                                };
+
+                                if (upState?.url) {
+                                  return (
+                                    <a
+                                      href={upState.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="w-full h-8 px-3 rounded-lg bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-sky-100 dark:hover:bg-sky-950/80 transition-colors"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                      <span>{tr(lang, 'Tersimpan di Google Drive (24 jam)', 'Saved to Google Drive (24h)')}</span>
+                                      <ExternalLink className="w-3 h-3 shrink-0" />
+                                    </a>
+                                  );
+                                }
+
+                                return (
+                                  <div className="space-y-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleUploadToDrive()}
+                                      disabled={Boolean(upState?.uploading)}
+                                      className="w-full h-8 px-3 rounded-lg bg-white dark:bg-zinc-900 hover:bg-sky-50 dark:hover:bg-sky-950/40 border border-sky-200 dark:border-sky-800/70 text-sky-700 dark:text-sky-300 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-70"
+                                    >
+                                      {upState?.uploading ? (
+                                        <>
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                          <span className="tabular-nums">
+                                            {tr(
+                                              lang,
+                                              `Mengunggah ke Google Drive... ${upState.progress}%`,
+                                              `Uploading to Google Drive... ${upState.progress}%`,
+                                            )}
+                                          </span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <CloudUpload className="w-3.5 h-3.5 shrink-0" />
+                                          <span>
+                                            {tr(
+                                              lang,
+                                              'Simpan ke Google Drive (24 Jam)',
+                                              'Save to Google Drive (24h)',
+                                            )}
+                                          </span>
+                                        </>
+                                      )}
+                                    </button>
+                                    {upState?.uploading && (
+                                      <div className="h-1 w-full rounded-full bg-sky-100 dark:bg-sky-950 overflow-hidden">
+                                        <div
+                                          className="h-full bg-sky-500 transition-all duration-150"
+                                          style={{ width: `${upState.progress}%` }}
+                                        />
+                                      </div>
+                                    )}
+                                    {upState?.error && (
+                                      <p className="text-[10px] text-red-600 dark:text-red-400 break-words">
+                                        {upState.error}
+                                      </p>
+                                    )}
                                   </div>
                                 );
                               })()}

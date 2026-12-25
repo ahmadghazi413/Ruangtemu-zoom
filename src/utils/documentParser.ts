@@ -56,7 +56,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
 
 export interface ParsedDocumentResult {
   title: string;
-  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx';
+  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'html';
   aspectRatio: number;
   pages: string[];
 }
@@ -3921,7 +3921,7 @@ function renderExcelSheetsToPages(
             ctx.strokeRect(curX, gridTop, cw, colHeadH);
 
             ctx.fillStyle = '#475569';
-            ctx.font = '700 12px "JetBrains Mono", monospace';
+            ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
             ctx.fillText(colLetter, curX + cw / 2, gridTop + colHeadH / 2);
@@ -3941,7 +3941,7 @@ function renderExcelSheetsToPages(
             ctx.strokeRect(padX, y, rowNumW, rowH);
 
             ctx.fillStyle = '#64748B';
-            ctx.font = '500 12px "JetBrains Mono", monospace';
+            ctx.font = '500 12px "Plus Jakarta Sans", sans-serif';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
             ctx.fillText(String(r + 1), padX + rowNumW / 2, y + rowH / 2);
@@ -4456,7 +4456,448 @@ export async function parseProjectDocumentFile(
     return parseTextSpreadsheetToPages(text, cleanTitle, onProgress);
   }
 
+  if (ext === 'html' || ext === 'htm' || file.type === 'text/html') {
+    const MAX_HTML_BYTES = 5 * 1024 * 1024;
+    if (buffer.byteLength > MAX_HTML_BYTES) {
+      throw new Error('Ukuran file HTML terlalu besar (maksimal 5 MB).');
+    }
+    const rawHtml = new TextDecoder('utf-8').decode(buffer);
+    return parseHtmlToPages(rawHtml, cleanTitle, onProgress);
+  }
+
   throw new Error(
-    'Format file belum didukung. Gunakan file PDF (.pdf), Word (.docx), Excel (.xlsx / .csv), atau PowerPoint (.pptx).',
+    'Format file belum didukung. Gunakan file PDF (.pdf), Word (.docx), Excel (.xlsx / .csv), PowerPoint (.pptx), atau HTML (.html).',
   );
+}
+
+const BLOCKED_HTML_TAGS = new Set([
+  'script',
+  'noscript',
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'applet',
+  'base',
+  'meta',
+  'link',
+  'form',
+  'audio',
+  'video',
+  'canvas',
+  'portal',
+  'textarea',
+]);
+
+function sanitizeCssText(rawCss: string): string {
+  return rawCss
+    .replace(/@import[^;]*;?/gi, '')
+    .replace(/@font-face\s*\{[^}]*\}/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, '')
+    .replace(/behavior\s*:[^;}]*/gi, '')
+    .replace(/-moz-binding\s*:[^;}]*/gi, '')
+    .replace(/url\s*\(\s*['"]?\s*(?!data:image\/(?:png|jpeg|jpg|gif|webp);base64,)[^)]*\)/gi, 'none');
+}
+
+function sanitizeInlineStyle(rawStyle: string): string {
+  return sanitizeCssText(rawStyle)
+    .replace(/position\s*:\s*fixed/gi, 'position: relative');
+}
+
+function sanitizeHtmlElement(root: Element): void {
+  const toRemove: Element[] = [];
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  let node = walker.nextNode();
+  while (node) {
+    const el = node as Element;
+    const tag = el.tagName.toLowerCase();
+    if (BLOCKED_HTML_TAGS.has(tag)) {
+      toRemove.push(el);
+      node = walker.nextNode();
+      continue;
+    }
+    if (tag === 'input') {
+      const inputType = (el.getAttribute('type') || '').toLowerCase();
+      if (inputType === 'password' || inputType === 'file' || inputType === 'hidden') {
+        toRemove.push(el);
+        node = walker.nextNode();
+        continue;
+      }
+    }
+    if (tag === 'style') {
+      el.textContent = sanitizeCssText(el.textContent || '');
+    }
+    const attrs = Array.from(el.attributes);
+    for (const attr of attrs) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim();
+      if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction' || name === 'action' || name === 'ping') {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'style') {
+        el.setAttribute('style', sanitizeInlineStyle(val));
+        continue;
+      }
+      if (name === 'src' || name === 'poster' || name === 'background') {
+        const isSafeDataImage = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(val);
+        if (!isSafeDataImage) {
+          el.removeAttribute(attr.name);
+        }
+        continue;
+      }
+      if (name === 'href' || name === 'xlink:href') {
+        if (!val.startsWith('#')) {
+          el.removeAttribute(attr.name);
+        }
+        continue;
+      }
+    }
+    node = walker.nextNode();
+  }
+  for (const el of toRemove) {
+    el.remove();
+  }
+}
+
+function estimateHtmlElementHeight(el: Element): number {
+  const tag = el.tagName.toLowerCase();
+  const textLen = (el.textContent || '').trim().length;
+  if (tag === 'h1') return Math.max(60, Math.ceil(textLen / 38) * 44 + 28);
+  if (tag === 'h2') return Math.max(48, Math.ceil(textLen / 46) * 34 + 22);
+  if (tag === 'h3' || tag === 'h4') return Math.max(38, Math.ceil(textLen / 56) * 28 + 18);
+  if (tag === 'table') {
+    const rows = el.querySelectorAll('tr').length;
+    return Math.max(60, rows * 38 + 24);
+  }
+  if (tag === 'ul' || tag === 'ol') {
+    const items = el.querySelectorAll('li').length;
+    return Math.max(44, items * 30 + Math.ceil(textLen / 90) * 18 + 16);
+  }
+  if (tag === 'pre') {
+    const lines = (el.textContent || '').split(/\r?\n/).length;
+    return Math.max(50, lines * 22 + 28);
+  }
+  if (tag === 'hr') return 26;
+  if (tag === 'img') return 260;
+  return Math.max(30, Math.ceil(textLen / 95) * 24 + 18);
+}
+
+async function renderHtmlPageViaForeignObject(
+  stylesCss: string,
+  bodyBg: string,
+  innerXhtml: string,
+  pageW: number,
+  pageH: number,
+  pageNum: number,
+  totalPages: number,
+): Promise<string> {
+  const footerXhtml =
+    totalPages > 1
+      ? `<div style="position:absolute;bottom:14px;right:28px;font-size:12px;color:#64748b;font-family:'Plus Jakarta Sans',system-ui,sans-serif;">${pageNum} / ${totalPages}</div>`
+      : '';
+  const safeCss = stylesCss.replace(/]]>/g, '');
+  const wrapperXhtml =
+    `<div xmlns="http://www.w3.org/1999/xhtml" style="width:${pageW}px;height:${pageH}px;box-sizing:border-box;overflow:hidden;position:relative;padding:36px 44px;background:${bodyBg};color:#0f172a;font-family:'Plus Jakarta Sans',system-ui,-apple-system,sans-serif;font-size:15px;line-height:1.55;">` +
+    (safeCss ? `<style><![CDATA[${safeCss}]]></style>` : '') +
+    `${innerXhtml}${footerXhtml}</div>`;
+  const svgMarkup =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${pageW}" height="${pageH}" viewBox="0 0 ${pageW} ${pageH}">` +
+    `<foreignObject x="0" y="0" width="${pageW}" height="${pageH}">${wrapperXhtml}</foreignObject>` +
+    `</svg>`;
+  const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+  const img = await loadImage(svgUrl);
+  const canvas = document.createElement('canvas');
+  canvas.width = pageW;
+  canvas.height = pageH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas tidak tersedia.');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, pageW, pageH);
+  ctx.drawImage(img, 0, 0, pageW, pageH);
+  try {
+    return canvasToCompactDataUrl(canvas, 0.84);
+  } finally {
+    releaseCanvas(canvas);
+  }
+}
+
+function renderHtmlBlocksFallbackCanvas(
+  doc: Document,
+  title: string,
+  pageW: number,
+  pageH: number,
+): string[] {
+  const padX = 56;
+  const padY = 52;
+  const contentW = pageW - padX * 2;
+  const maxY = pageH - 56;
+
+  type BlockItem =
+    | { kind: 'heading'; level: number; text: string }
+    | { kind: 'paragraph'; text: string }
+    | { kind: 'code'; text: string }
+    | { kind: 'list-item'; text: string }
+    | { kind: 'table'; rows: string[][] };
+
+  const blocks: BlockItem[] = [];
+  const collect = (parent: Element) => {
+    for (const child of Array.from(parent.children)) {
+      const tag = child.tagName.toLowerCase();
+      if (tag === 'style' || tag === 'title') continue;
+      if (/^h[1-6]$/.test(tag)) {
+        const text = (child.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text) blocks.push({ kind: 'heading', level: Number(tag[1]), text });
+      } else if (tag === 'p') {
+        const text = (child.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text) blocks.push({ kind: 'paragraph', text });
+      } else if (tag === 'pre') {
+        const text = (child.textContent || '').trim();
+        if (text) blocks.push({ kind: 'code', text });
+      } else if (tag === 'ul' || tag === 'ol') {
+        Array.from(child.querySelectorAll(':scope > li')).forEach((li, idx) => {
+          const text = (li.textContent || '').replace(/\s+/g, ' ').trim();
+          if (text) {
+            blocks.push({
+              kind: 'list-item',
+              text: tag === 'ol' ? `${idx + 1}. ${text}` : `• ${text}`,
+            });
+          }
+        });
+      } else if (tag === 'table') {
+        const rows = Array.from(child.querySelectorAll('tr')).map((tr) =>
+          Array.from(tr.querySelectorAll('th, td')).map((cell) =>
+            (cell.textContent || '').replace(/\s+/g, ' ').trim(),
+          ),
+        );
+        if (rows.length > 0) blocks.push({ kind: 'table', rows });
+      } else if (child.children.length > 0) {
+        collect(child);
+      } else {
+        const text = (child.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text) blocks.push({ kind: 'paragraph', text });
+      }
+    }
+  };
+  collect(doc.body);
+  if (blocks.length === 0) {
+    const rawText = (doc.body.textContent || '').replace(/\s+/g, ' ').trim();
+    blocks.push({ kind: 'paragraph', text: rawText || title });
+  }
+
+  const canvases: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; y: number }> = [];
+  const createPage = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = pageW;
+    canvas.height = pageH;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, pageW, pageH);
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    const page = { canvas, ctx, y: padY };
+    canvases.push(page);
+    return page;
+  };
+
+  let page = createPage();
+  const ensureSpace = (needed: number): boolean => {
+    if (page.y + needed <= maxY) return true;
+    if (canvases.length >= MAX_PAGES) return false;
+    page = createPage();
+    return true;
+  };
+
+  for (const block of blocks) {
+    if (block.kind === 'heading') {
+      const size = block.level === 1 ? 30 : block.level === 2 ? 24 : 20;
+      const lineH = size + 10;
+      page.ctx.font = `700 ${size}px "Plus Jakarta Sans", sans-serif`;
+      const lines = wrapTextLines(page.ctx, block.text, contentW);
+      if (!ensureSpace(lines.length * lineH + 14)) break;
+      page.ctx.fillStyle = '#0f172a';
+      for (const line of lines) {
+        page.ctx.fillText(line, padX, page.y);
+        page.y += lineH;
+      }
+      page.y += 12;
+    } else if (block.kind === 'paragraph' || block.kind === 'list-item') {
+      page.ctx.font = '400 17px "Plus Jakarta Sans", sans-serif';
+      const indent = block.kind === 'list-item' ? 18 : 0;
+      const lines = wrapTextLines(page.ctx, block.text, contentW - indent);
+      const lineH = 26;
+      for (const line of lines) {
+        if (!ensureSpace(lineH)) break;
+        page.ctx.fillStyle = '#1e293b';
+        page.ctx.fillText(line, padX + indent, page.y);
+        page.y += lineH;
+      }
+      page.y += block.kind === 'list-item' ? 6 : 12;
+    } else if (block.kind === 'code') {
+      page.ctx.font = '400 14px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const rawLines = block.text.split(/\r?\n/).slice(0, 24);
+      const boxH = rawLines.length * 20 + 20;
+      if (!ensureSpace(boxH)) break;
+      page.ctx.fillStyle = '#f1f5f9';
+      page.ctx.fillRect(padX, page.y, contentW, boxH);
+      page.ctx.strokeStyle = '#cbd5e1';
+      page.ctx.strokeRect(padX, page.y, contentW, boxH);
+      page.ctx.fillStyle = '#0f172a';
+      rawLines.forEach((line, idx) => {
+        page.ctx.fillText(line.slice(0, 110), padX + 12, page.y + 10 + idx * 20);
+      });
+      page.y += boxH + 14;
+    } else if (block.kind === 'table') {
+      const colCount = Math.max(1, ...block.rows.map((r) => r.length));
+      const colW = contentW / colCount;
+      const lineH = 22;
+      const pad = 8;
+      for (let rIdx = 0; rIdx < block.rows.length; rIdx++) {
+        const row = block.rows[rIdx];
+        page.ctx.font = `${rIdx === 0 ? '600' : '400'} 15px "Plus Jakarta Sans", sans-serif`;
+        const wrapped = row.map((c) => wrapTextLines(page.ctx, c, colW - pad * 2));
+        const maxLines = Math.max(1, ...wrapped.map((l) => l.length));
+        const rowH = maxLines * lineH + pad * 2;
+        if (!ensureSpace(rowH)) break;
+        for (let cIdx = 0; cIdx < colCount; cIdx++) {
+          const x = padX + cIdx * colW;
+          page.ctx.fillStyle = rIdx === 0 ? '#f1f5f9' : '#ffffff';
+          page.ctx.fillRect(x, page.y, colW, rowH);
+          page.ctx.strokeStyle = '#cbd5e1';
+          page.ctx.strokeRect(x, page.y, colW, rowH);
+          page.ctx.fillStyle = '#0f172a';
+          (wrapped[cIdx] || []).forEach((line, lIdx) => {
+            page.ctx.fillText(line, x + pad, page.y + pad + lIdx * lineH);
+          });
+        }
+        page.y += rowH;
+      }
+      page.y += 14;
+    }
+  }
+
+  const total = canvases.length;
+  return canvases.map((p, idx) => {
+    if (total > 1) {
+      p.ctx.fillStyle = '#64748b';
+      p.ctx.font = '500 14px "Plus Jakarta Sans", sans-serif';
+      p.ctx.textAlign = 'right';
+      p.ctx.fillText(`${idx + 1} / ${total}`, pageW - 36, pageH - 30);
+    }
+    const url = canvasToCompactDataUrl(p.canvas, 0.84);
+    releaseCanvas(p.canvas);
+    return url;
+  });
+}
+
+async function parseHtmlToPages(
+  rawHtml: string,
+  fallbackTitle: string,
+  onProgress?: (status: string) => void,
+): Promise<ParsedDocumentResult> {
+  onProgress?.('Membaca & membersihkan file HTML...');
+  const parser = new DOMParser();
+  const parsedDoc = parser.parseFromString(rawHtml, 'text/html');
+  const htmlTitle = parsedDoc.title?.trim();
+  const title = (htmlTitle || fallbackTitle || 'Dokumen HTML').slice(0, 80);
+
+  sanitizeHtmlElement(parsedDoc.documentElement);
+
+  const pageW = isUltraLowRamDevice() ? 960 : 1280;
+  const pageH = isUltraLowRamDevice() ? 540 : 720;
+
+  // Collect sanitized <style> blocks
+  const styleTexts = Array.from(parsedDoc.querySelectorAll('style'))
+    .map((s) => sanitizeCssText(s.textContent || ''))
+    .filter(Boolean)
+    .join('\n');
+
+  // Remove <style> nodes from body before slicing blocks
+  parsedDoc.querySelectorAll('body style').forEach((s) => s.remove());
+
+  const serializer = new XMLSerializer();
+  const slideNodes = Array.from(
+    parsedDoc.body.querySelectorAll(':scope > section, :scope > .slide, :scope > .page, :scope > [data-slide]'),
+  );
+
+  let pageGroups: Node[][];
+  if (slideNodes.length > 1) {
+    pageGroups = slideNodes.slice(0, MAX_PAGES).map((n) => [n]);
+  } else {
+    const bodyChildren = Array.from(parsedDoc.body.childNodes).filter((node) => {
+      if (node.nodeType === Node.TEXT_NODE) return Boolean(node.textContent?.trim());
+      return node.nodeType === Node.ELEMENT_NODE;
+    });
+    if (bodyChildren.length === 0) {
+      pageGroups = [[parsedDoc.createTextNode(title)]];
+    } else {
+      pageGroups = [];
+      let currentGroup: Node[] = [];
+      let currentH = 0;
+      const maxContentH = pageH - 110;
+      for (const child of bodyChildren) {
+        const estH =
+          child.nodeType === Node.ELEMENT_NODE
+            ? estimateHtmlElementHeight(child as Element)
+            : Math.max(24, Math.ceil((child.textContent?.trim().length || 0) / 95) * 24 + 12);
+        if (currentGroup.length > 0 && currentH + estH > maxContentH && pageGroups.length < MAX_PAGES - 1) {
+          pageGroups.push(currentGroup);
+          currentGroup = [child];
+          currentH = estH;
+        } else {
+          currentGroup.push(child);
+          currentH += estH;
+        }
+      }
+      if (currentGroup.length > 0) pageGroups.push(currentGroup);
+    }
+  }
+
+  const rawBodyBg = (parsedDoc.body.getAttribute('bgcolor') || '#ffffff').trim();
+  const safeBodyBg = /^#[0-9a-fA-F]{3,8}$|^[a-zA-Z]+$/.test(rawBodyBg) ? rawBodyBg : '#ffffff';
+
+  const pages: string[] = [];
+  let foreignObjectFailed = false;
+  for (let i = 0; i < pageGroups.length && i < MAX_PAGES; i++) {
+    onProgress?.(`Merender halaman HTML ${i + 1} / ${Math.min(pageGroups.length, MAX_PAGES)}...`);
+    const container = parsedDoc.createElement('div');
+    for (const node of pageGroups[i]) {
+      container.appendChild(node.cloneNode(true));
+    }
+    const innerXhtml = serializer.serializeToString(container);
+    try {
+      const pageUrl = await renderHtmlPageViaForeignObject(
+        styleTexts,
+        safeBodyBg,
+        innerXhtml,
+        pageW,
+        pageH,
+        i + 1,
+        Math.min(pageGroups.length, MAX_PAGES),
+      );
+      pages.push(pageUrl);
+    } catch {
+      foreignObjectFailed = true;
+      break;
+    }
+  }
+
+  if (foreignObjectFailed || pages.length === 0) {
+    onProgress?.('Merender konten HTML dengan mode kompatibilitas...');
+    const fallbackPages = renderHtmlBlocksFallbackCanvas(parsedDoc, title, pageW, pageH);
+    return {
+      title,
+      fileType: 'html',
+      aspectRatio: pageW / pageH,
+      pages: fallbackPages,
+    };
+  }
+
+  return {
+    title,
+    fileType: 'html',
+    aspectRatio: pageW / pageH,
+    pages,
+  };
 }

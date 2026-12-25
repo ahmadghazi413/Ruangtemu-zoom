@@ -27,6 +27,7 @@ import {
   fetchUserMeetings,
   formatGoogleAuthError,
   isGoogleRedirectPending,
+  recordWebVisitInFirestore,
   sanitizeRoomCodeForDb,
   signInWithGoogle,
   signOutGoogle,
@@ -106,6 +107,40 @@ function buildCameraConstraints(
   };
 }
 
+function buildAudioConstraints(deviceId?: string): MediaTrackConstraints {
+  return {
+    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: { ideal: 1 },
+  };
+}
+
+async function acquireMicStream(deviceId?: string): Promise<MediaStream> {
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: buildAudioConstraints(deviceId),
+    });
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : '';
+    if (
+      errName === 'OverconstrainedError' ||
+      errName === 'NotFoundError' ||
+      errName === 'ConstraintNotSatisfiedError'
+    ) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: buildAudioConstraints(undefined),
+        });
+      } catch {
+        return navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+    }
+    throw err;
+  }
+}
+
 function createPeerId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -134,6 +169,8 @@ export default function App() {
   const [scheduledEndAt, setScheduledEndAt] = useState<number | undefined>(() => incomingInvite?.scheduledEndAt);
   const [roomError, setRoomError] = useState<string | null>(null);
   const [scheduleAutoEndNotice, setScheduleAutoEndNotice] = useState<string | null>(null);
+  const [hostModerationNotice, setHostModerationNotice] = useState<string | null>(null);
+  const hostModerationTimerRef = useRef<number | null>(null);
   const [joined, setJoined] = useState(false);
   const joinedAtRef = useRef<number>(0);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -159,6 +196,7 @@ export default function App() {
   const lastSavedCountRef = useRef<number>(1);
   const ensuringMeetingRef = useRef<boolean>(false);
   const pendingDocRef = useRef<MeetingRecord | null>(null);
+  const activeGuestMeetingIdRef = useRef<string | null>(null);
   const deletingMeetingIdsRef = useRef<Set<string>>(new Set());
 
   // Keep one stable MediaStream identity across the entire session so WebRTC stream.id never mutates
@@ -185,7 +223,14 @@ export default function App() {
   const [isSpectating, setIsSpectating] = useState(false);
   const [screenQualityTierState, setScreenQualityTierState] = useState<ScreenQualityTier>('720p');
   const [camOn, setCamOn] = useState(false);
+  const camOnRef = useRef(false);
+  camOnRef.current = camOn;
+  const camToggleVersionRef = useRef(0);
+  const mediaInitVersionRef = useRef(0);
   const [micOn, setMicOn] = useState(false);
+  const micOnRef = useRef(false);
+  micOnRef.current = micOn;
+  const micToggleVersionRef = useRef(0);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const mediaInitPromiseRef = useRef<Promise<void> | null>(null);
@@ -251,6 +296,25 @@ export default function App() {
       // ignore storage errors
     }
   }, [lang]);
+
+  useEffect(() => {
+    try {
+      const key = 'ziiyou_visit_recorded_v1';
+      if (window.sessionStorage.getItem(key)) return;
+      window.sessionStorage.setItem(key, '1');
+      void recordWebVisitInFirestore()
+        .then((savedToFirestore) => {
+          if (!savedToFirestore) {
+            void fetch('/api/analytics/visit', { method: 'POST' }).catch(() => undefined);
+          }
+        })
+        .catch(() => {
+          void fetch('/api/analytics/visit', { method: 'POST' }).catch(() => undefined);
+        });
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
@@ -418,11 +482,17 @@ export default function App() {
           if (!turnData?.turnConfig?.url) {
             const storedTurn = await fetchTurnServerConfig().catch(() => null);
             if (active && storedTurn && storedTurn.url) {
-              await fetch('/api/admin/turn-config', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(storedTurn),
-              }).catch(() => undefined);
+              const turnToken = await user.getIdToken().catch(() => '');
+              if (turnToken) {
+                await fetch('/api/admin/turn-config', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${turnToken}`,
+                  },
+                  body: JSON.stringify(storedTurn),
+                }).catch(() => undefined);
+              }
             }
           }
         }
@@ -568,6 +638,56 @@ export default function App() {
     setMediaRevision((r) => r + 1);
   }, [camOn, rawVideoTrack, processedTrack, bgMode]);
 
+  // Detect hardware unplug / OS permission revocation so UI never falsely shows mic or camera ON
+  useEffect(() => {
+    const stream = stableLocalStreamRef.current;
+    if (!stream) return;
+
+    const onAudioEnded = () => {
+      if (stream.getAudioTracks().some((t) => t.readyState === 'live')) return;
+      micToggleVersionRef.current += 1;
+      micOnRef.current = false;
+      setMicOn(false);
+      setMediaError(
+        tr(
+          langRef.current,
+          'Mikrofon terputus atau izin dicabut. Sambungkan kembali lalu klik Unmute.',
+          'Microphone disconnected or permission revoked. Reconnect it and click Unmute.',
+        ),
+      );
+      setMediaRevision((r) => r + 1);
+    };
+
+    const onVideoEnded = () => {
+      if (rawVideoTrackRef.current && rawVideoTrackRef.current.readyState === 'live') return;
+      camToggleVersionRef.current += 1;
+      rawVideoTrackRef.current = null;
+      setRawVideoTrack(null);
+      camOnRef.current = false;
+      setCamOn(false);
+      setMediaError(
+        tr(
+          langRef.current,
+          'Kamera terputus atau izin dicabut. Sambungkan kembali lalu klik Start Video.',
+          'Camera disconnected or permission revoked. Reconnect it and click Start Video.',
+        ),
+      );
+      setMediaRevision((r) => r + 1);
+    };
+
+    const audioTracks = stream.getAudioTracks();
+    audioTracks.forEach((t) => t.addEventListener('ended', onAudioEnded));
+    if (rawVideoTrack) {
+      rawVideoTrack.addEventListener('ended', onVideoEnded);
+    }
+    return () => {
+      audioTracks.forEach((t) => t.removeEventListener('ended', onAudioEnded));
+      if (rawVideoTrack) {
+        rawVideoTrack.removeEventListener('ended', onVideoEnded);
+      }
+    };
+  }, [rawVideoTrack, mediaRevision]);
+
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
@@ -601,6 +721,9 @@ export default function App() {
   }, [refreshDevices]);
 
   const stopAllMedia = useCallback(() => {
+    mediaInitVersionRef.current += 1;
+    camToggleVersionRef.current += 1;
+    micToggleVersionRef.current += 1;
     rawVideoTrackRef.current?.stop();
     setRawVideoTrack(null);
     const stream = stableLocalStreamRef.current;
@@ -610,14 +733,16 @@ export default function App() {
         t.stop();
       }
     }
+    camOnRef.current = false;
     setCamOn(false);
+    micOnRef.current = false;
     setMicOn(false);
     setMediaError(null);
     setMediaRevision((r) => r + 1);
   }, []);
 
   const initMedia = useCallback(
-    async (camId?: string, micId?: string) => {
+    async (camId?: string, micId?: string, preserveMute = false) => {
       if (!navigator.mediaDevices?.getUserMedia) {
         setMediaError(
           tr(
@@ -628,8 +753,11 @@ export default function App() {
         );
         return;
       }
+      mediaInitVersionRef.current += 1;
+      const initVersion = mediaInitVersionRef.current;
       setMediaLoading(true);
       setMediaError(null);
+      const shouldKeepMuted = preserveMute && !micOnRef.current;
 
       replaceStreamTracks([]);
 
@@ -637,15 +765,22 @@ export default function App() {
         try {
           return await navigator.mediaDevices.getUserMedia({
             video: buildCameraConstraints(cId, lowBandwidthRef.current, cameraAspectRef.current),
-            audio: mId ? { deviceId: { exact: mId } } : true,
+            audio: buildAudioConstraints(mId),
           });
         } catch (err) {
           const name = err instanceof Error ? err.name : '';
-          if ((cId || mId) && (name === 'OverconstrainedError' || name === 'NotFoundError' || name === 'ConstraintNotSatisfiedError')) {
-            return navigator.mediaDevices.getUserMedia({
-              video: buildCameraConstraints(undefined, lowBandwidthRef.current, cameraAspectRef.current),
-              audio: true,
-            });
+          if (name === 'OverconstrainedError' || name === 'NotFoundError' || name === 'ConstraintNotSatisfiedError') {
+            try {
+              return await navigator.mediaDevices.getUserMedia({
+                video: buildCameraConstraints(undefined, lowBandwidthRef.current, cameraAspectRef.current),
+                audio: buildAudioConstraints(undefined),
+              });
+            } catch {
+              return navigator.mediaDevices.getUserMedia({
+                video: buildCameraConstraints(undefined, lowBandwidthRef.current, cameraAspectRef.current),
+                audio: true,
+              });
+            }
           }
           throw err;
         }
@@ -653,29 +788,40 @@ export default function App() {
 
       try {
         const captured = await tryGetCamAndMic(camId, micId);
+        if (mediaInitVersionRef.current !== initVersion) {
+          captured.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const audioTracks = captured.getAudioTracks();
+        const nextMicOn = audioTracks.length > 0 && !shouldKeepMuted;
+        audioTracks.forEach((t) => {
+          t.enabled = nextMicOn;
+        });
+        const nextCamOn = captured.getVideoTracks().length > 0;
         replaceStreamTracks(captured.getTracks());
-        setCamOn(captured.getVideoTracks().length > 0);
-        setMicOn(captured.getAudioTracks().length > 0);
+        camOnRef.current = nextCamOn;
+        setCamOn(nextCamOn);
+        micOnRef.current = nextMicOn;
+        setMicOn(nextMicOn);
         await refreshDevices();
       } catch {
+        if (mediaInitVersionRef.current !== initVersion) return;
         try {
-          let audioOnly: MediaStream;
-          try {
-            audioOnly = await navigator.mediaDevices.getUserMedia({
-              audio: micId ? { deviceId: { exact: micId } } : true,
-              video: false,
-            });
-          } catch (audioErr) {
-            const errName = audioErr instanceof Error ? audioErr.name : '';
-            if (micId && (errName === 'OverconstrainedError' || errName === 'NotFoundError' || errName === 'ConstraintNotSatisfiedError')) {
-              audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            } else {
-              throw audioErr;
-            }
+          const audioOnly = await acquireMicStream(micId);
+          if (mediaInitVersionRef.current !== initVersion) {
+            audioOnly.getTracks().forEach((t) => t.stop());
+            return;
           }
+          const audioTracks = audioOnly.getAudioTracks();
+          const nextMicOn = audioTracks.length > 0 && !shouldKeepMuted;
+          audioTracks.forEach((t) => {
+            t.enabled = nextMicOn;
+          });
           replaceStreamTracks(audioOnly.getTracks());
+          camOnRef.current = false;
           setCamOn(false);
-          setMicOn(audioOnly.getAudioTracks().length > 0);
+          micOnRef.current = nextMicOn;
+          setMicOn(nextMicOn);
           setMediaError(
             tr(
               langRef.current,
@@ -685,8 +831,11 @@ export default function App() {
           );
           await refreshDevices();
         } catch {
+          if (mediaInitVersionRef.current !== initVersion) return;
           replaceStreamTracks([]);
+          camOnRef.current = false;
           setCamOn(false);
+          micOnRef.current = false;
           setMicOn(false);
           setMediaError(
             tr(
@@ -697,7 +846,9 @@ export default function App() {
           );
         }
       } finally {
-        setMediaLoading(false);
+        if (mediaInitVersionRef.current === initVersion) {
+          setMediaLoading(false);
+        }
       }
     },
     [refreshDevices, replaceStreamTracks],
@@ -728,58 +879,68 @@ export default function App() {
     const stream = stableLocalStreamRef.current;
     if (!stream) return;
 
-    const audioTracks = stream.getAudioTracks().filter((t) => t.readyState === 'live');
-    if (audioTracks.length > 0) {
-      const next = !micOn;
-      audioTracks.forEach((t) => {
+    micToggleVersionRef.current += 1;
+    const toggleVersion = micToggleVersionRef.current;
+
+    const allAudioTracks = stream.getAudioTracks();
+    const liveAudioTracks = allAudioTracks.filter((t) => t.readyState === 'live');
+    if (liveAudioTracks.length > 0) {
+      const next = !micOnRef.current;
+      allAudioTracks.forEach((t) => {
         t.enabled = next;
       });
+      micOnRef.current = next;
       setMicOn(next);
       setMediaRevision((r) => r + 1);
       return;
     }
 
     try {
-      let audioStream: MediaStream;
-      try {
-        audioStream = await navigator.mediaDevices.getUserMedia({
-          audio: selectedMicId ? { deviceId: { exact: selectedMicId } } : true,
-        });
-      } catch (err) {
-        const errName = err instanceof Error ? err.name : '';
-        if (selectedMicId && (errName === 'OverconstrainedError' || errName === 'NotFoundError' || errName === 'ConstraintNotSatisfiedError')) {
-          audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        } else {
-          throw err;
-        }
-      }
+      const audioStream = await acquireMicStream(selectedMicId || undefined);
       const newTrack = audioStream.getAudioTracks()[0];
       if (!newTrack) {
+        micOnRef.current = false;
         setMicOn(false);
         return;
       }
+      if (micToggleVersionRef.current !== toggleVersion) {
+        audioStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      for (const oldAudio of stream.getAudioTracks()) {
+        stream.removeTrack(oldAudio);
+        oldAudio.stop();
+      }
+      newTrack.enabled = true;
       stream.addTrack(newTrack);
+      micOnRef.current = true;
       setMicOn(true);
       setMediaError(null);
       setMediaRevision((r) => r + 1);
       await refreshDevices();
     } catch {
+      micOnRef.current = false;
       setMicOn(false);
       setMediaError(tr(langRef.current, 'Tidak dapat mengakses mikrofon.', 'Unable to access microphone.'));
     }
-  }, [micOn, selectedMicId, refreshDevices]);
+  }, [selectedMicId, refreshDevices]);
 
   const handleToggleCam = useCallback(async () => {
     const stream = stableLocalStreamRef.current;
     if (!stream) return;
 
-    if (camOn) {
+    camToggleVersionRef.current += 1;
+    const toggleVersion = camToggleVersionRef.current;
+
+    if (camOnRef.current) {
       rawVideoTrackRef.current?.stop();
+      rawVideoTrackRef.current = null;
       setRawVideoTrack(null);
       for (const t of stream.getVideoTracks()) {
-        t.stop();
         stream.removeTrack(t);
+        t.stop();
       }
+      camOnRef.current = false;
       setCamOn(false);
       setMediaRevision((r) => r + 1);
       return;
@@ -801,19 +962,37 @@ export default function App() {
           throw err;
         }
       }
+      if (camToggleVersionRef.current !== toggleVersion) {
+        camStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const newVideoTrack = camStream.getVideoTracks()[0];
-      if (!newVideoTrack) return;
+      if (!newVideoTrack) {
+        camStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      if (rawVideoTrackRef.current && rawVideoTrackRef.current !== newVideoTrack) {
+        rawVideoTrackRef.current.stop();
+      }
+      for (const oldVideo of stream.getVideoTracks()) {
+        stream.removeTrack(oldVideo);
+        oldVideo.stop();
+      }
+      rawVideoTrackRef.current = newVideoTrack;
       setRawVideoTrack(newVideoTrack);
       stream.addTrack(newVideoTrack);
+      camOnRef.current = true;
       setCamOn(true);
       setMediaError(null);
       setMediaRevision((r) => r + 1);
       await refreshDevices();
     } catch {
+      if (camToggleVersionRef.current !== toggleVersion) return;
+      camOnRef.current = false;
       setCamOn(false);
       setMediaError(tr(langRef.current, 'Tidak dapat mengakses kamera.', 'Unable to access camera.'));
     }
-  }, [camOn, selectedCamId, refreshDevices]);
+  }, [selectedCamId, refreshDevices]);
 
   // Adaptive camera resolution, aspect ratio (PC 16:9 or 4:3), and framerate
   useEffect(() => {
@@ -901,9 +1080,67 @@ export default function App() {
   const handleSelectCam = useCallback(
     async (deviceId: string) => {
       setSelectedCamId(deviceId);
-      await initMedia(deviceId, selectedMicId || undefined);
+      const stream = stableLocalStreamRef.current;
+      const hasLiveAudio = Boolean(stream?.getAudioTracks().some((t) => t.readyState === 'live'));
+      if (!stream || !hasLiveAudio) {
+        await initMedia(deviceId, selectedMicId || undefined, true);
+        return;
+      }
+
+      camToggleVersionRef.current += 1;
+      const toggleVersion = camToggleVersionRef.current;
+      try {
+        let camStream: MediaStream;
+        try {
+          camStream = await navigator.mediaDevices.getUserMedia({
+            video: buildCameraConstraints(deviceId || undefined, lowBandwidthRef.current, cameraAspectRef.current),
+          });
+        } catch (err) {
+          const errName = err instanceof Error ? err.name : '';
+          if (deviceId && (errName === 'OverconstrainedError' || errName === 'NotFoundError' || errName === 'ConstraintNotSatisfiedError')) {
+            camStream = await navigator.mediaDevices.getUserMedia({
+              video: buildCameraConstraints(undefined, lowBandwidthRef.current, cameraAspectRef.current),
+            });
+          } else {
+            throw err;
+          }
+        }
+        if (camToggleVersionRef.current !== toggleVersion) {
+          camStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const newVideoTrack = camStream.getVideoTracks()[0];
+        if (!newVideoTrack) {
+          camStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        if (rawVideoTrackRef.current && rawVideoTrackRef.current !== newVideoTrack) {
+          rawVideoTrackRef.current.stop();
+        }
+        for (const oldVideo of stream.getVideoTracks()) {
+          stream.removeTrack(oldVideo);
+          oldVideo.stop();
+        }
+        rawVideoTrackRef.current = newVideoTrack;
+        setRawVideoTrack(newVideoTrack);
+        stream.addTrack(newVideoTrack);
+        camOnRef.current = true;
+        setCamOn(true);
+        setMediaError(null);
+        setMediaRevision((r) => r + 1);
+        await refreshDevices();
+      } catch {
+        if (camToggleVersionRef.current !== toggleVersion) return;
+        setMediaError(
+          tr(
+            langRef.current,
+            'Tidak dapat mengganti perangkat kamera yang dipilih.',
+            'Unable to switch to the selected camera device.',
+          ),
+        );
+      }
     },
-    [initMedia, selectedMicId],
+    [initMedia, refreshDevices, selectedMicId],
   );
 
   const handleSelectMic = useCallback(
@@ -911,37 +1148,35 @@ export default function App() {
       setSelectedMicId(deviceId);
       const stream = stableLocalStreamRef.current;
       if (!stream || (!joined && stream.getTracks().length === 0)) {
-        await initMedia(selectedCamId || undefined, deviceId);
+        await initMedia(selectedCamId || undefined, deviceId, true);
         return;
       }
 
+      micToggleVersionRef.current += 1;
+      const toggleVersion = micToggleVersionRef.current;
       try {
-        let audioStream: MediaStream;
-        try {
-          audioStream = await navigator.mediaDevices.getUserMedia({
-            audio: deviceId ? { deviceId: { exact: deviceId } } : true,
-          });
-        } catch (err) {
-          const errName = err instanceof Error ? err.name : '';
-          if (deviceId && (errName === 'OverconstrainedError' || errName === 'NotFoundError' || errName === 'ConstraintNotSatisfiedError')) {
-            audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          } else {
-            throw err;
-          }
+        const audioStream = await acquireMicStream(deviceId || undefined);
+        if (micToggleVersionRef.current !== toggleVersion) {
+          audioStream.getTracks().forEach((t) => t.stop());
+          return;
         }
         const newAudioTrack = audioStream.getAudioTracks()[0];
-        if (!newAudioTrack) return;
+        if (!newAudioTrack) {
+          audioStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
 
         for (const oldAudio of stream.getAudioTracks()) {
           stream.removeTrack(oldAudio);
           oldAudio.stop();
         }
-        newAudioTrack.enabled = micOn;
+        newAudioTrack.enabled = micOnRef.current;
         stream.addTrack(newAudioTrack);
         setMediaError(null);
         setMediaRevision((r) => r + 1);
         await refreshDevices();
       } catch {
+        if (micToggleVersionRef.current !== toggleVersion) return;
         setMediaError(
           tr(
             langRef.current,
@@ -951,7 +1186,7 @@ export default function App() {
         );
       }
     },
-    [initMedia, joined, micOn, refreshDevices, selectedCamId],
+    [initMedia, joined, refreshDevices, selectedCamId],
   );
 
   const handleStopFullScreenShare = useCallback(() => {
@@ -990,6 +1225,87 @@ export default function App() {
     onStopRelay: handleStopRelayBridge,
   });
 
+  const handleForceMuteMic = useCallback(() => {
+    const stream = stableLocalStreamRef.current;
+    micToggleVersionRef.current += 1;
+    if (stream) {
+      stream.getAudioTracks().forEach((t) => {
+        t.enabled = false;
+      });
+    }
+    micOnRef.current = false;
+    setMicOn(false);
+    setMediaRevision((r) => r + 1);
+  }, []);
+
+  const handleForceDisableCam = useCallback(() => {
+    const stream = stableLocalStreamRef.current;
+    camToggleVersionRef.current += 1;
+    rawVideoTrackRef.current?.stop();
+    rawVideoTrackRef.current = null;
+    setRawVideoTrack(null);
+    if (stream) {
+      for (const t of stream.getVideoTracks()) {
+        stream.removeTrack(t);
+        t.stop();
+      }
+    }
+    camOnRef.current = false;
+    setCamOn(false);
+    setMediaRevision((r) => r + 1);
+  }, []);
+
+  const handleHostMediaForced = useCallback(
+    (action: 'mute-mic' | 'disable-cam', byName?: string) => {
+      const actor = byName?.trim();
+      if (action === 'mute-mic') {
+        handleForceMuteMic();
+        setHostModerationNotice(
+          actor
+            ? tr(
+                langRef.current,
+                `Mikrofon Anda dimatikan oleh ${actor}.`,
+                `Your microphone was muted by ${actor}.`,
+              )
+            : tr(
+                langRef.current,
+                'Mikrofon Anda dimatikan oleh host.',
+                'Your microphone was muted by the host.',
+              ),
+        );
+      } else {
+        handleForceDisableCam();
+        setHostModerationNotice(
+          actor
+            ? tr(
+                langRef.current,
+                `Kamera Anda dimatikan oleh ${actor}.`,
+                `Your camera was turned off by ${actor}.`,
+              )
+            : tr(
+                langRef.current,
+                'Kamera Anda dimatikan oleh host.',
+                'Your camera was turned off by the host.',
+              ),
+        );
+      }
+      if (hostModerationTimerRef.current !== null) {
+        window.clearTimeout(hostModerationTimerRef.current);
+      }
+      hostModerationTimerRef.current = window.setTimeout(() => {
+        hostModerationTimerRef.current = null;
+        setHostModerationNotice(null);
+      }, 4500);
+    },
+    [handleForceMuteMic, handleForceDisableCam],
+  );
+
+  const handleRenameSelf = useCallback((nextName: string) => {
+    const trimmed = nextName.trim().slice(0, 40);
+    if (!trimmed) return;
+    setName(trimmed);
+  }, []);
+
   const room = useMeetingRoom({
     roomId: roomCode,
     roomPassword,
@@ -1011,6 +1327,7 @@ export default function App() {
     isCreator: isRoomCreator || Boolean(user && activeMeetingId && savedMeetings.some((m) => m.id === activeMeetingId && m.ownerId === user.uid)),
     userUid: user?.uid || '',
     onRoomEnded: (byName) => onRoomEndedRef.current(byName),
+    onHostMediaForced: handleHostMediaForced,
   });
 
   const sendRecordingNoticeRef = useRef<(event: 'start' | 'stop') => void>(() => undefined);
@@ -1057,6 +1374,7 @@ export default function App() {
     localPeerId: peerId,
     localName: name,
     localCamOn: camOn,
+    localMicOn: micOn,
     localStream,
     localScreenStream,
     relayedScreen: room.relayedScreen,
@@ -1403,8 +1721,8 @@ export default function App() {
             throw new Error(
               tr(
                 langRef.current,
-                'Halaman perlu dimuat ulang karena aplikasi baru saja diperbarui. Tekan "Muat Ulang Halaman" di bawah lalu bagikan file PDF/Word/Excel/PPT kembali.',
-                'The page needs to be reloaded because the app was just updated. Press "Reload Page" below and share your PDF/Word/Excel/PPT file again.',
+                'Halaman perlu dimuat ulang karena aplikasi baru saja diperbarui. Tekan "Muat Ulang Halaman" di bawah lalu bagikan file PDF/Word/Excel/PPT/HTML kembali.',
+                'The page needs to be reloaded because the app was just updated. Press "Reload Page" below and share your PDF/Word/Excel/PPT/HTML file again.',
               ),
             );
           }
@@ -1443,10 +1761,14 @@ export default function App() {
       }
 
       const rawBody = await res.text();
-      let data: { document?: SharedDocumentMeta; error?: string } = {};
+      let data: { document?: SharedDocumentMeta; documents?: SharedDocumentMeta[]; error?: string } = {};
       if (rawBody) {
         try {
-          data = JSON.parse(rawBody) as { document?: SharedDocumentMeta; error?: string };
+          data = JSON.parse(rawBody) as {
+            document?: SharedDocumentMeta;
+            documents?: SharedDocumentMeta[];
+            error?: string;
+          };
         } catch {
           data = {};
         }
@@ -1472,6 +1794,9 @@ export default function App() {
       }
       handleStopFullScreenShare();
       room.setSharedDocument(data.document);
+      if (Array.isArray(data.documents)) {
+        room.setSharedDocuments(data.documents);
+      }
     },
     [roomCode, peerId, handleStopFullScreenShare, room],
   );
@@ -1598,6 +1923,8 @@ export default function App() {
       setScheduleAutoEndNotice(null);
       setRoomCode(cleanCode);
       pendingDocRef.current = existingDoc ?? null;
+      activeGuestMeetingIdRef.current =
+        existingDoc && existingDoc.ownerId === 'guest' ? existingDoc.id : null;
       const nextUrl = buildInviteUrl({
         roomCode: cleanCode,
         title: overrideTitle ?? meetingTitle,
@@ -1753,12 +2080,19 @@ export default function App() {
       handleStopFullScreenShare();
       stopAllMedia();
       const docIdToEnd = activeMeetingId;
+      const guestDocIdToEnd = activeGuestMeetingIdRef.current;
       ensuringMeetingRef.current = false;
       pendingDocRef.current = null;
+      activeGuestMeetingIdRef.current = null;
       setHandRaised(false);
       setScreenRelayMode(false);
       setIsRoomCreator(false);
       setRoomError(null);
+      if (hostModerationTimerRef.current !== null) {
+        window.clearTimeout(hostModerationTimerRef.current);
+        hostModerationTimerRef.current = null;
+      }
+      setHostModerationNotice(null);
       setJoined(false);
       setActiveMeetingId(null);
       setNotes([]);
@@ -1766,9 +2100,12 @@ export default function App() {
       setIsSpectating(false);
       setName((prev) => prev.replace(/^\[Spectator\]\s*/, ''));
       if (markMeetingEnded && user && docIdToEnd && !wasSpectating) {
+        setSavedMeetings((prev) => prev.filter((m) => m.id !== docIdToEnd));
         void endMeetingRecord(docIdToEnd)
           .then(() => loadMeetings(user.uid))
           .catch(() => undefined);
+      } else if (markMeetingEnded && !user && guestDocIdToEnd && !wasSpectating) {
+        setGuestMeetings(deleteGuestMeeting(guestDocIdToEnd));
       }
     },
     [recorder, handleStopFullScreenShare, stopAllMedia, activeMeetingId, user, isSpectating, loadMeetings],
@@ -1997,6 +2334,7 @@ export default function App() {
       onVisiblePeersChange={room.updateVisiblePeers}
       sharedSnapshot={room.sharedSnapshot}
       sharedDocument={room.sharedDocument}
+      sharedDocuments={room.sharedDocuments}
       presentationLayout={room.presentationLayout}
       presentationViewport={room.presentationViewport}
       onChangePresentationLayout={room.setPresentationLayout}
@@ -2024,6 +2362,7 @@ export default function App() {
       onUploadDocumentFile={handleUploadDocumentFile}
       onClearSnapshot={room.clearSnapshot}
       onChangeDocumentPage={room.setDocumentPage}
+      onSwitchDocument={room.switchDocument}
       onClearDocument={room.clearDocument}
       onAddAnnotationStroke={room.addAnnotationStroke}
       onRemoveAnnotationStroke={room.removeAnnotationStroke}
@@ -2042,6 +2381,16 @@ export default function App() {
       onLeaveRoom={() => handleLeaveRoom(false)}
       isHostOrCreator={isHostOrCreator}
       onEndMeetingAll={handleEndMeetingAll}
+      onRenameSelf={handleRenameSelf}
+      onHostControlParticipant={room.controlParticipantMedia}
+      hostModerationNotice={hostModerationNotice}
+      onClearHostModerationNotice={() => {
+        if (hostModerationTimerRef.current !== null) {
+          window.clearTimeout(hostModerationTimerRef.current);
+          hostModerationTimerRef.current = null;
+        }
+        setHostModerationNotice(null);
+      }}
       appDownloadsConfig={appDownloads}
       onOpenDownloadModal={() => setAppDownloadModalOpen(true)}
       bgMode={bgMode}

@@ -754,6 +754,7 @@ interface ParticipantConnection extends ParticipantInfo {
   ws: WebSocket;
   isAlive: boolean;
   missedPings: number;
+  userUid?: string;
 }
 
 interface SharedSnapshot {
@@ -770,7 +771,7 @@ interface SharedDocumentMeta {
   senderId: string;
   senderName: string;
   title: string;
-  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx';
+  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'html';
   totalPages: number;
   currentPage: number;
   aspectRatio: number;
@@ -849,6 +850,7 @@ interface RoomState {
   screenRelay: RelayedScreenFrame | null;
   sharedSnapshot: SharedSnapshot | null;
   sharedDocument: StoredDocument | null;
+  sharedDocuments: StoredDocument[];
   pendingDocClearTimer: ReturnType<typeof setTimeout> | null;
   pendingDocClearSenderId: string | null;
   pendingEmptyDeleteTimer: ReturnType<typeof setTimeout> | null;
@@ -895,6 +897,7 @@ function getOrCreateRoom(roomId: string): RoomState {
       screenRelay: null,
       sharedSnapshot: null,
       sharedDocument: null,
+      sharedDocuments: [],
       pendingDocClearTimer: null,
       pendingDocClearSenderId: null,
       pendingEmptyDeleteTimer: null,
@@ -921,6 +924,12 @@ function serializeDocumentMeta(doc: StoredDocument | null): SharedDocumentMeta |
     aspectRatio: doc.aspectRatio,
     updatedAt: doc.updatedAt,
   };
+}
+
+function serializeDocumentsList(room: RoomState): SharedDocumentMeta[] {
+  return room.sharedDocuments
+    .map((d) => serializeDocumentMeta(d))
+    .filter((d): d is SharedDocumentMeta => d !== null);
 }
 
 function serializeParticipants(room: RoomState): ParticipantInfo[] {
@@ -999,6 +1008,7 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use((_req, res, next) => {
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=(self)');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     next();
   });
 
@@ -1144,8 +1154,21 @@ async function startServer(): Promise<void> {
     }
 
     const fileType = body.fileType;
-    if (fileType !== 'pdf' && fileType !== 'docx' && fileType !== 'pptx' && fileType !== 'xlsx') {
-      res.status(400).json({ error: 'Tipe dokumen harus pdf, docx, pptx, atau xlsx.' });
+    if (
+      fileType !== 'pdf' &&
+      fileType !== 'docx' &&
+      fileType !== 'pptx' &&
+      fileType !== 'xlsx' &&
+      fileType !== 'html'
+    ) {
+      res.status(400).json({ error: 'Tipe dokumen harus pdf, docx, pptx, xlsx, atau html.' });
+      return;
+    }
+
+    if (room.sharedDocuments.length >= 3) {
+      res.status(409).json({
+        error: 'Maksimal 3 file dapat dibuka bersamaan. Tutup salah satu file dari menu File terlebih dahulu.',
+      });
       return;
     }
 
@@ -1192,21 +1215,21 @@ async function startServer(): Promise<void> {
     };
 
     clearPendingDocTimer(room);
+    room.sharedDocuments = [...room.sharedDocuments, doc];
     room.sharedDocument = doc;
     if (room.sharedSnapshot) {
       room.sharedSnapshot = null;
       broadcastToRoom(room, { type: 'snapshot:updated', snapshot: null });
     }
-    room.annotations = [];
     room.presentationLayout = 'auto';
     room.presentationViewport = { ...DEFAULT_VIEWPORT };
-    broadcastToRoom(room, { type: 'annotation:cleared', scopeKey: null });
     broadcastToRoom(room, { type: 'presentation:layout', layout: room.presentationLayout });
     broadcastToRoom(room, { type: 'presentation:viewport', viewport: room.presentationViewport });
 
     const meta = serializeDocumentMeta(doc)!;
-    broadcastToRoom(room, { type: 'document:updated', document: meta });
-    res.json({ document: meta });
+    const documents = serializeDocumentsList(room);
+    broadcastToRoom(room, { type: 'document:updated', document: meta, documents });
+    res.json({ document: meta, documents });
   });
 
   app.get('/api/rooms/:roomId/document/:docId/page/:pageIndex', (req, res) => {
@@ -1223,8 +1246,10 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const doc = room.sharedDocument;
-    if (!doc || doc.id !== req.params.docId) {
+    const doc =
+      room.sharedDocuments.find((d) => d.id === req.params.docId) ||
+      (room.sharedDocument?.id === req.params.docId ? room.sharedDocument : null);
+    if (!doc) {
       res.status(404).end();
       return;
     }
@@ -1443,7 +1468,12 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.get('/api/admin/active-rooms', (_req, res) => {
+  app.get('/api/admin/active-rooms', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
     const activeRooms = [];
     let totalLiveSockets = 0;
     for (const [roomId, room] of rooms.entries()) {
@@ -1486,6 +1516,319 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // Server-side Analytics Snapshot Store (Admin-authenticated sync/import/export)
+  interface StoredAnalyticsMeeting {
+    id: string;
+    ownerId: string;
+    roomCode: string;
+    title: string;
+    status: 'scheduled' | 'active' | 'ended';
+    participantCount: number;
+    createdAt: number;
+    updatedAt: number;
+  }
+  interface StoredAnalyticsUser {
+    uid: string;
+    displayName: string;
+    photoUrl?: string;
+    createdAt: number;
+    updatedAt: number;
+  }
+  interface StoredAnalyticsStore {
+    meetings: StoredAnalyticsMeeting[];
+    users: StoredAnalyticsUser[];
+    source: string;
+    updatedAt: number;
+  }
+
+  const ANALYTICS_STORE_FILE = path.join(process.cwd(), 'uploads', 'analytics-store.json');
+
+  const loadStoredAnalytics = (): StoredAnalyticsStore => {
+    try {
+      if (fs.existsSync(ANALYTICS_STORE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(ANALYTICS_STORE_FILE, 'utf-8')) as Partial<StoredAnalyticsStore>;
+        return {
+          meetings: Array.isArray(parsed.meetings) ? parsed.meetings : [],
+          users: Array.isArray(parsed.users) ? parsed.users : [],
+          source: typeof parsed.source === 'string' ? parsed.source : 'server',
+          updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+        };
+      }
+    } catch {
+      // ignore corrupt file
+    }
+    return { meetings: [], users: [], source: 'none', updatedAt: 0 };
+  };
+
+  const saveStoredAnalytics = (store: StoredAnalyticsStore): void => {
+    try {
+      const dir = path.dirname(ANALYTICS_STORE_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(ANALYTICS_STORE_FILE, JSON.stringify(store), 'utf-8');
+    } catch {
+      // ignore disk write errors
+    }
+  };
+
+  let serverAnalyticsStore: StoredAnalyticsStore = loadStoredAnalytics();
+
+  const sanitizeImportedMeetings = (raw: unknown): StoredAnalyticsMeeting[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: StoredAnalyticsMeeting[] = [];
+    for (const item of raw.slice(0, 5000)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const id = String(obj.id || obj.meetingId || '').trim().slice(0, 120);
+      const roomCode = String(obj.roomCode || obj.code || '').trim().slice(0, 80);
+      if (!id && !roomCode) continue;
+      const safeId = id || `imp-${roomCode}-${Number(obj.createdAt) || Date.now()}`;
+      const rawStatus = String(obj.status || 'ended').toLowerCase();
+      const status: 'scheduled' | 'active' | 'ended' =
+        rawStatus === 'active' ? 'active' : rawStatus === 'scheduled' ? 'scheduled' : 'ended';
+      const createdAt = Number(obj.createdAt) || Date.now();
+      const updatedAt = Number(obj.updatedAt) || createdAt;
+      out.push({
+        id: safeId,
+        ownerId: String(obj.ownerId || '').trim().slice(0, 120),
+        roomCode: roomCode || safeId,
+        title: String(obj.title || `Rapat ${roomCode || safeId}`).trim().slice(0, 120),
+        status,
+        participantCount: Math.min(500, Math.max(1, Math.round(Number(obj.participantCount) || 1))),
+        createdAt: Number.isFinite(createdAt) && createdAt > 0 ? createdAt : Date.now(),
+        updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now(),
+      });
+    }
+    return out;
+  };
+
+  const sanitizeImportedUsers = (raw: unknown): StoredAnalyticsUser[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: StoredAnalyticsUser[] = [];
+    for (const item of raw.slice(0, 5000)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const uid = String(obj.uid || obj.id || '').trim().slice(0, 120);
+      if (!uid) continue;
+      const createdAt = Number(obj.createdAt) || Date.now();
+      const updatedAt = Number(obj.updatedAt) || createdAt;
+      const photoUrl = typeof obj.photoUrl === 'string' && /^https?:\/\//i.test(obj.photoUrl)
+        ? obj.photoUrl.slice(0, 500)
+        : undefined;
+      out.push({
+        uid,
+        displayName: String(obj.displayName || obj.name || 'Pengguna').trim().slice(0, 100),
+        ...(photoUrl ? { photoUrl } : {}),
+        createdAt: Number.isFinite(createdAt) && createdAt > 0 ? createdAt : Date.now(),
+        updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now(),
+      });
+    }
+    return out;
+  };
+
+  app.get('/api/admin/analytics/imported', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      meetings: serverAnalyticsStore.meetings,
+      users: serverAnalyticsStore.users,
+      source: serverAnalyticsStore.source,
+      updatedAt: serverAnalyticsStore.updatedAt,
+    });
+  });
+
+  app.post('/api/admin/analytics/import', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+    const body = (req.body || {}) as {
+      meetings?: unknown;
+      users?: unknown;
+      source?: unknown;
+      replace?: unknown;
+    };
+    const incomingMeetings = sanitizeImportedMeetings(body.meetings);
+    const incomingUsers = sanitizeImportedUsers(body.users);
+    if (incomingMeetings.length === 0 && incomingUsers.length === 0) {
+      res.status(400).json({ ok: false, error: 'Tidak ada data rapat atau pengguna valid untuk diimpor.' });
+      return;
+    }
+
+    const meetingMap = new Map<string, StoredAnalyticsMeeting>();
+    if (!body.replace) {
+      for (const m of serverAnalyticsStore.meetings) meetingMap.set(m.id, m);
+    }
+    for (const m of incomingMeetings) meetingMap.set(m.id, m);
+
+    const userMap = new Map<string, StoredAnalyticsUser>();
+    if (!body.replace) {
+      for (const u of serverAnalyticsStore.users) userMap.set(u.uid, u);
+    }
+    for (const u of incomingUsers) userMap.set(u.uid, u);
+
+    serverAnalyticsStore = {
+      meetings: Array.from(meetingMap.values()).slice(0, 5000),
+      users: Array.from(userMap.values()).slice(0, 5000),
+      source: typeof body.source === 'string' ? body.source.slice(0, 80) : 'import',
+      updatedAt: Date.now(),
+    };
+    saveStoredAnalytics(serverAnalyticsStore);
+
+    res.json({
+      ok: true,
+      meetingsCount: serverAnalyticsStore.meetings.length,
+      usersCount: serverAnalyticsStore.users.length,
+      updatedAt: serverAnalyticsStore.updatedAt,
+      meetings: serverAnalyticsStore.meetings,
+      users: serverAnalyticsStore.users,
+    });
+  });
+
+  app.delete('/api/admin/analytics/imported', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+    serverAnalyticsStore = { meetings: [], users: [], source: 'none', updatedAt: Date.now() };
+    saveStoredAnalytics(serverAnalyticsStore);
+    res.json({ ok: true });
+  });
+
+  // Real Web Visitor / Pageview Counter with Admin-configurable baseline (no hardcoded fake counts)
+  interface WebVisitsStore {
+    baselineVisits: number;
+    baselineNote: string;
+    totalLiveVisits: number;
+    dailyByDate: Record<string, number>;
+    monthlyByMonth: Record<string, number>;
+    updatedAt: number;
+  }
+
+  const WEB_VISITS_FILE = path.join(process.cwd(), 'uploads', 'web-visits.json');
+
+  const getDateKeysNow = () => {
+    const d = new Date();
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return { dayKey: `${yyyy}-${mm}-${dd}`, monthKey: `${yyyy}-${mm}` };
+  };
+
+  const loadWebVisits = (): WebVisitsStore => {
+    try {
+      if (fs.existsSync(WEB_VISITS_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(WEB_VISITS_FILE, 'utf-8')) as Partial<WebVisitsStore>;
+        return {
+          baselineVisits: Math.max(0, Math.floor(Number(parsed.baselineVisits) || 0)),
+          baselineNote: typeof parsed.baselineNote === 'string' ? parsed.baselineNote.slice(0, 120) : '',
+          totalLiveVisits: Math.max(0, Math.floor(Number(parsed.totalLiveVisits) || 0)),
+          dailyByDate: parsed.dailyByDate && typeof parsed.dailyByDate === 'object' ? parsed.dailyByDate : {},
+          monthlyByMonth:
+            parsed.monthlyByMonth && typeof parsed.monthlyByMonth === 'object' ? parsed.monthlyByMonth : {},
+          updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+        };
+      }
+    } catch {
+      // ignore corrupt file
+    }
+    return {
+      baselineVisits: 0,
+      baselineNote: '',
+      totalLiveVisits: 0,
+      dailyByDate: {},
+      monthlyByMonth: {},
+      updatedAt: 0,
+    };
+  };
+
+  const saveWebVisits = (store: WebVisitsStore): void => {
+    try {
+      const dir = path.dirname(WEB_VISITS_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      // Trim daily history to last 180 days to keep file compact
+      const dayEntries = Object.entries(store.dailyByDate).sort(([a], [b]) => a.localeCompare(b));
+      const trimmedDaily =
+        dayEntries.length > 180 ? Object.fromEntries(dayEntries.slice(-180)) : store.dailyByDate;
+      fs.writeFileSync(
+        WEB_VISITS_FILE,
+        JSON.stringify({ ...store, dailyByDate: trimmedDaily }),
+        'utf-8',
+      );
+    } catch {
+      // ignore disk errors
+    }
+  };
+
+  let webVisitsStore: WebVisitsStore = loadWebVisits();
+  let visitsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleWebVisitsSave = () => {
+    if (visitsSaveTimer) return;
+    visitsSaveTimer = setTimeout(() => {
+      visitsSaveTimer = null;
+      saveWebVisits(webVisitsStore);
+    }, 1500);
+  };
+
+  const buildVisitsSummary = () => {
+    const { dayKey, monthKey } = getDateKeysNow();
+    return {
+      baselineVisits: webVisitsStore.baselineVisits,
+      baselineNote: webVisitsStore.baselineNote,
+      totalLiveVisits: webVisitsStore.totalLiveVisits,
+      totalCombinedVisits: webVisitsStore.baselineVisits + webVisitsStore.totalLiveVisits,
+      todayVisits: webVisitsStore.dailyByDate[dayKey] || 0,
+      monthVisits: webVisitsStore.monthlyByMonth[monthKey] || 0,
+      dailyByDate: webVisitsStore.dailyByDate,
+      monthlyByMonth: webVisitsStore.monthlyByMonth,
+      updatedAt: webVisitsStore.updatedAt,
+    };
+  };
+
+  app.post('/api/analytics/visit', (_req, res) => {
+    const { dayKey, monthKey } = getDateKeysNow();
+    webVisitsStore.totalLiveVisits += 1;
+    webVisitsStore.dailyByDate[dayKey] = (webVisitsStore.dailyByDate[dayKey] || 0) + 1;
+    webVisitsStore.monthlyByMonth[monthKey] = (webVisitsStore.monthlyByMonth[monthKey] || 0) + 1;
+    webVisitsStore.updatedAt = Date.now();
+    scheduleWebVisitsSave();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/analytics/visits', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+    res.json({ ok: true, visits: buildVisitsSummary() });
+  });
+
+  app.post('/api/admin/analytics/visits/baseline', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+    const body = (req.body || {}) as { baselineVisits?: unknown; baselineNote?: unknown };
+    const parsed = Math.floor(Number(body.baselineVisits));
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100_000_000) {
+      res.status(400).json({ ok: false, error: 'Masukkan angka baseline kunjungan yang valid (≥ 0).' });
+      return;
+    }
+    webVisitsStore.baselineVisits = parsed;
+    webVisitsStore.baselineNote =
+      typeof body.baselineNote === 'string' ? body.baselineNote.trim().slice(0, 120) : '';
+    webVisitsStore.updatedAt = Date.now();
+    saveWebVisits(webVisitsStore);
+    res.json({ ok: true, visits: buildVisitsSummary() });
+  });
+
   app.get('/api/turn-config', async (_req, res) => {
     if (!activeTurnConfig && !turnConfigExplicitlySet) {
       await syncTurnConfigFromFirestore().catch(() => null);
@@ -1493,7 +1836,12 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, turnConfig: activeTurnConfig });
   });
 
-  app.post('/api/admin/turn-config', (req, res) => {
+  app.post('/api/admin/turn-config', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
     try {
       const body = req.body as { url?: string; username?: string; credential?: string } | undefined;
       const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
@@ -2074,11 +2422,13 @@ async function startServer(): Promise<void> {
           if (isExplicitHostExit) {
             clearPendingDocTimer(room);
             room.sharedDocument = null;
+            room.sharedDocuments = [];
             room.annotations = [];
             presentationEnded = true;
             broadcastToRoom(room, {
               type: 'document:updated',
               document: null,
+              documents: [],
             });
             broadcastToRoom(room, {
               type: 'annotation:cleared',
@@ -2100,10 +2450,12 @@ async function startServer(): Promise<void> {
               if (!targetRoom.sharedDocument || targetRoom.sharedDocument.id !== capturedDocId) return;
 
               targetRoom.sharedDocument = null;
+              targetRoom.sharedDocuments = [];
               targetRoom.annotations = [];
               broadcastToRoom(targetRoom, {
                 type: 'document:updated',
                 document: null,
+                documents: [],
               });
               broadcastToRoom(targetRoom, {
                 type: 'annotation:cleared',
@@ -2272,6 +2624,7 @@ async function startServer(): Promise<void> {
           ws,
           isAlive: true,
           missedPings: 0,
+          userUid: incomingUserUid || undefined,
         };
 
         clearPendingEmptyTimer(room);
@@ -2309,6 +2662,7 @@ async function startServer(): Promise<void> {
           screenRelay: room.screenRelay,
           sharedSnapshot: room.sharedSnapshot,
           sharedDocument: serializeDocumentMeta(room.sharedDocument),
+          sharedDocuments: serializeDocumentsList(room),
           presentationLayout: room.presentationLayout,
           presentationViewport: room.presentationViewport,
           annotations: room.annotations,
@@ -2484,6 +2838,7 @@ async function startServer(): Promise<void> {
         room.screenRelay = null;
         room.sharedSnapshot = null;
         room.sharedDocument = null;
+        room.sharedDocuments = [];
         room.annotations = [];
         clearPendingDocTimer(room);
         clearPendingEmptyTimer(room);
@@ -2498,12 +2853,62 @@ async function startServer(): Promise<void> {
         broadcastToRoom(room, {
           type: 'document:updated',
           document: null,
+          documents: [],
         });
         broadcastToRoom(room, {
           type: 'room:ended',
           byName: sender.name,
         });
         rooms.delete(currentRoomId);
+        return;
+      }
+
+      if (type === 'host:control-participant') {
+        const canModerate =
+          room.hostPeerId === sender.id ||
+          Boolean(room.creatorUid && sender.userUid && sender.userUid === room.creatorUid);
+        if (!canModerate) {
+          sendToSocket(ws, {
+            type: 'room:error',
+            code: 'NOT_HOST',
+            message: 'Hanya host atau pembuat ruangan yang dapat mengatur mikrofon atau kamera peserta.',
+          });
+          return;
+        }
+        const targetPeerId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : '';
+        const action =
+          msg.action === 'mute-mic' || msg.action === 'disable-cam' ? msg.action : null;
+        if (!targetPeerId || !action || targetPeerId === sender.id) return;
+        const target = room.participants.get(targetPeerId);
+        if (!target) return;
+
+        if (action === 'mute-mic') {
+          target.micOn = false;
+        } else {
+          target.camOn = false;
+        }
+
+        if (target.ws.readyState === WebSocket.OPEN) {
+          sendToSocket(target.ws, {
+            type: 'host:media-forced',
+            action,
+            byName: sender.name,
+          });
+        }
+
+        broadcastToRoom(room, {
+          type: 'participant:updated',
+          participant: {
+            id: target.id,
+            name: target.name,
+            camOn: target.camOn,
+            micOn: target.micOn,
+            screenSharing: target.screenSharing,
+            handRaised: Boolean(target.handRaised),
+            networkQuality: target.networkQuality ?? 'good',
+            joinedAt: target.joinedAt,
+          },
+        });
         return;
       }
 
@@ -2552,10 +2957,11 @@ async function startServer(): Promise<void> {
             },
           });
         }
-        if (room.sharedDocument) {
+        if (room.sharedDocument || room.sharedDocuments.length > 0) {
           clearPendingDocTimer(room);
           room.sharedDocument = null;
-          broadcastToRoom(room, { type: 'document:updated', document: null });
+          room.sharedDocuments = [];
+          broadcastToRoom(room, { type: 'document:updated', document: null, documents: [] });
         }
         if (room.sharedSnapshot) {
           room.sharedSnapshot = null;
@@ -2642,10 +3048,11 @@ async function startServer(): Promise<void> {
           dataUrl,
           updatedAt: Date.now(),
         };
-        if (room.sharedDocument) {
+        if (room.sharedDocument || room.sharedDocuments.length > 0) {
           clearPendingDocTimer(room);
           room.sharedDocument = null;
-          broadcastToRoom(room, { type: 'document:updated', document: null });
+          room.sharedDocuments = [];
+          broadcastToRoom(room, { type: 'document:updated', document: null, documents: [] });
         }
         room.sharedSnapshot = snapshot;
         room.presentationLayout = 'auto';
@@ -2693,10 +3100,69 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (type === 'document:switch') {
+        const docId = typeof msg.docId === 'string' ? msg.docId.trim() : '';
+        if (!docId) return;
+        const targetDoc = room.sharedDocuments.find((d) => d.id === docId);
+        if (!targetDoc) return;
+        const canSwitch =
+          targetDoc.senderId === sender.id ||
+          room.hostPeerId === sender.id ||
+          (room.sharedDocument && room.sharedDocument.senderId === sender.id);
+        if (!canSwitch) return;
+        if (room.sharedDocument?.id === targetDoc.id) return;
+        targetDoc.updatedAt = Date.now();
+        room.sharedDocument = targetDoc;
+        room.presentationViewport = { ...DEFAULT_VIEWPORT };
+        broadcastToRoom(room, { type: 'presentation:viewport', viewport: room.presentationViewport });
+        broadcastToRoom(room, {
+          type: 'document:updated',
+          document: serializeDocumentMeta(targetDoc),
+          documents: serializeDocumentsList(room),
+        });
+        return;
+      }
+
       if (type === 'document:clear') {
-        if (room.sharedDocument && room.sharedDocument.senderId !== sender.id) return;
+        const targetDocId = typeof msg.docId === 'string' && msg.docId.trim() ? msg.docId.trim() : null;
+        if (targetDocId) {
+          const target = room.sharedDocuments.find((d) => d.id === targetDocId);
+          if (!target) return;
+          const canClose = target.senderId === sender.id || room.hostPeerId === sender.id;
+          if (!canClose) return;
+          room.sharedDocuments = room.sharedDocuments.filter((d) => d.id !== targetDocId);
+          room.annotations = room.annotations.filter((s) => !s.scopeKey.startsWith(`doc:${targetDocId}:`));
+          if (room.sharedDocument?.id === targetDocId) {
+            room.sharedDocument =
+              room.sharedDocuments.length > 0
+                ? room.sharedDocuments[room.sharedDocuments.length - 1]
+                : null;
+          }
+          room.presentationViewport = { ...DEFAULT_VIEWPORT };
+          if (!room.sharedDocument) {
+            clearPendingDocTimer(room);
+            room.presentationLayout = 'auto';
+            broadcastToRoom(room, { type: 'presentation:layout', layout: room.presentationLayout });
+          }
+          broadcastToRoom(room, { type: 'presentation:viewport', viewport: room.presentationViewport });
+          broadcastToRoom(room, {
+            type: 'document:updated',
+            document: serializeDocumentMeta(room.sharedDocument),
+            documents: serializeDocumentsList(room),
+          });
+          return;
+        }
+
+        if (
+          room.sharedDocument &&
+          room.sharedDocument.senderId !== sender.id &&
+          room.hostPeerId !== sender.id
+        ) {
+          return;
+        }
         clearPendingDocTimer(room);
         room.sharedDocument = null;
+        room.sharedDocuments = [];
         room.annotations = room.annotations.filter((s) => !s.scopeKey.startsWith('doc:'));
         room.presentationLayout = 'auto';
         room.presentationViewport = { ...DEFAULT_VIEWPORT };
@@ -2705,6 +3171,7 @@ async function startServer(): Promise<void> {
         broadcastToRoom(room, {
           type: 'document:updated',
           document: null,
+          documents: [],
         });
         return;
       }

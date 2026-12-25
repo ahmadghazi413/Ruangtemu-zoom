@@ -60,18 +60,22 @@ import {
   fetchSfuServerConfig,
   fetchSiteAnnouncementConfig,
   fetchTurnServerConfig,
+  fetchWebVisitsSummaryFromFirestore,
   isFirebaseStorageUrl,
   saveAppDownloadsConfig,
   saveDomainTransitionConfig,
   saveSfuServerConfig,
   saveSiteAnnouncementConfig,
   saveTurnServerConfig,
+  saveWebVisitBaselineInFirestore,
   uploadInstallerToFirebaseStorage,
+  type WebVisitsSummary,
 } from '../firebase';
 import type { DomainTransitionPreviewMode } from './DomainTransitionOverlay';
 import { ZiiYouLogo } from './ZiiYouLogo';
 import { getInitials } from '../utils/audio';
 import { type AppLang, getDateLocale, tr } from '../utils/i18n';
+import { GoogleDriveCard } from './GoogleDriveCard';
 
 interface AdminModalProps {
   open: boolean;
@@ -175,6 +179,18 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   const [analyticsMeetings, setAnalyticsMeetings] = useState<MeetingRecord[]>([]);
   const [analyticsUsers, setAnalyticsUsers] = useState<UserProfileRecord[]>([]);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const [serverAnalyticsBusy, setServerAnalyticsBusy] = useState(false);
+  const [serverAnalyticsNotice, setServerAnalyticsNotice] = useState<{
+    type: 'ok' | 'error';
+    text: string;
+  } | null>(null);
+  const [serverAnalyticsUpdatedAt, setServerAnalyticsUpdatedAt] = useState(0);
+  const [webVisits, setWebVisits] = useState<WebVisitsSummary | null>(null);
+  const [webVisitsFallbackNote, setWebVisitsFallbackNote] = useState(false);
+  const [baselineInput, setBaselineInput] = useState('');
+  const [baselineNoteInput, setBaselineNoteInput] = useState('');
+  const [baselineSaving, setBaselineSaving] = useState(false);
+  const importAnalyticsInputRef = React.useRef<HTMLInputElement | null>(null);
   const [chartMetric, setChartMetric] = useState<'meetings' | 'participants' | 'users'>('meetings');
   const [selectedYear, setSelectedYear] = useState<'recent12' | string>('recent12');
   const [userSearch, setUserSearch] = useState('');
@@ -746,7 +762,11 @@ export const AdminModal: React.FC<AdminModalProps> = ({
 
   const pollLiveServerStats = async () => {
     try {
-      const res = await fetch('/api/admin/active-rooms');
+      const token = await auth.currentUser?.getIdToken().catch(() => '');
+      if (!token) return;
+      const res = await fetch('/api/admin/active-rooms', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
       if (!res.ok) return;
       const data = (await res.json()) as {
         ok: boolean;
@@ -812,8 +832,13 @@ export const AdminModal: React.FC<AdminModalProps> = ({
       }> = [];
 
       try {
-        const res = await fetch('/api/admin/active-rooms');
-        if (res.ok) {
+        const token = await auth.currentUser?.getIdToken().catch(() => '');
+        const res = token
+          ? await fetch('/api/admin/active-rooms', {
+              headers: { Authorization: `Bearer ${token}` },
+            })
+          : null;
+        if (res && res.ok) {
           const data = (await res.json()) as {
             ok: boolean;
             rooms: typeof liveServerRooms;
@@ -836,18 +861,85 @@ export const AdminModal: React.FC<AdminModalProps> = ({
       ]);
 
       const activeList = dbList.status === 'fulfilled' ? dbList.value : [];
-      if (fullMeetingsRes.status === 'fulfilled') {
-        setAnalyticsMeetings(fullMeetingsRes.value);
-      } else {
-        setAnalyticsMeetings(activeList);
-      }
-      if (fullUsersRes.status === 'fulfilled') {
-        setAnalyticsUsers(fullUsersRes.value);
-      } else {
+      const liveMeetings =
+        fullMeetingsRes.status === 'fulfilled' ? fullMeetingsRes.value : activeList;
+      const liveUsers = fullUsersRes.status === 'fulfilled' ? fullUsersRes.value : [];
+
+      if (fullUsersRes.status !== 'fulfilled') {
         setAnalyticsError(
           tr(lang, 'Statistik pengguna belum dapat dimuat dari Firestore.', 'Unable to load user statistics from Firestore yet.'),
         );
       }
+
+      // Merge any server-stored/imported analytics snapshot (live Firestore takes precedence)
+      let importedMeetings: MeetingRecord[] = [];
+      let importedUsers: UserProfileRecord[] = [];
+      try {
+        const token = await auth.currentUser?.getIdToken().catch(() => '');
+        if (token) {
+          const impRes = await fetch('/api/admin/analytics/imported', {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          });
+          if (impRes.ok) {
+            const impData = (await impRes.json()) as {
+              meetings?: MeetingRecord[];
+              users?: UserProfileRecord[];
+              updatedAt?: number;
+            };
+            importedMeetings = Array.isArray(impData.meetings) ? impData.meetings : [];
+            importedUsers = Array.isArray(impData.users) ? impData.users : [];
+            if (typeof impData.updatedAt === 'number' && impData.updatedAt > 0) {
+              setServerAnalyticsUpdatedAt(impData.updatedAt);
+            }
+          }
+          let loadedFromFirestore = false;
+          try {
+            const fsVisits = await fetchWebVisitsSummaryFromFirestore();
+            setWebVisits(fsVisits);
+            setWebVisitsFallbackNote(false);
+            setBaselineInput(String(fsVisits.baselineVisits || 0));
+            setBaselineNoteInput(fsVisits.baselineNote || '');
+            loadedFromFirestore = true;
+          } catch {
+            // Firestore rules for analyticsMeta/analyticsDaily may not be published on ziiyou-app yet
+          }
+
+          if (!loadedFromFirestore) {
+            const visitsRes = await fetch('/api/admin/analytics/visits', {
+              headers: { Authorization: `Bearer ${token}` },
+              cache: 'no-store',
+            });
+            if (visitsRes.ok) {
+              const visitsData = (await visitsRes.json()) as {
+                visits?: WebVisitsSummary;
+              };
+              if (visitsData.visits) {
+                setWebVisits({ ...visitsData.visits, source: 'server' });
+                setWebVisitsFallbackNote(true);
+                setBaselineInput(String(visitsData.visits.baselineVisits || 0));
+                setBaselineNoteInput(visitsData.visits.baselineNote || '');
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore transient server fetch errors
+      }
+
+      const meetingMerge = new Map<string, MeetingRecord>();
+      for (const m of importedMeetings) meetingMerge.set(m.id, m);
+      for (const m of liveMeetings) meetingMerge.set(m.id, m);
+      setAnalyticsMeetings(
+        Array.from(meetingMerge.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)),
+      );
+
+      const userMerge = new Map<string, UserProfileRecord>();
+      for (const u of importedUsers) userMerge.set(u.uid, u);
+      for (const u of liveUsers) userMerge.set(u.uid, u);
+      setAnalyticsUsers(
+        Array.from(userMerge.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
+      );
 
       const mergedMap = new Map<string, MeetingRecord>();
 
@@ -1162,15 +1254,31 @@ export const AdminModal: React.FC<AdminModalProps> = ({
     };
     try {
       const saved = await saveTurnServerConfig(config);
-      localStorage.setItem(TURN_CONFIG_KEY, JSON.stringify(saved));
-      await fetch('/api/admin/turn-config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(saved),
-      }).catch(() => undefined);
-      setTurnSavedFeedback(
-        '✓ Tersimpan permanen di Firestore & Server! Tidak akan hilang saat logout/republish dan otomatis aktif di semua perangkat.',
-      );
+      try {
+        localStorage.setItem(TURN_CONFIG_KEY, JSON.stringify(saved));
+      } catch {
+        // ignore private-mode storage errors
+      }
+      const token = await auth.currentUser?.getIdToken().catch(() => '');
+      const syncRes = token
+        ? await fetch('/api/admin/turn-config', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(saved),
+          }).catch(() => null)
+        : null;
+      if (syncRes && syncRes.ok) {
+        setTurnSavedFeedback(
+          '✓ Tersimpan permanen di Firestore & Server! Tidak akan hilang saat logout/republish dan otomatis aktif di semua perangkat.',
+        );
+      } else {
+        setTurnSavedFeedback(
+          'Tersimpan di Firestore, namun sinkronisasi ke server aktif belum selesai. Coba muat ulang panel admin.',
+        );
+      }
       setTimeout(() => setTurnSavedFeedback(null), 5000);
     } catch (err) {
       setTurnSavedFeedback(err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi TURN.');
@@ -2381,13 +2489,486 @@ export const AdminModal: React.FC<AdminModalProps> = ({
             </div>
           )}
 
-          {activeTab === 'analytics' && (
+          {activeTab === 'analytics' && (() => {
+            const handleSyncToServer = async () => {
+              setServerAnalyticsBusy(true);
+              setServerAnalyticsNotice(null);
+              try {
+                const token = await auth.currentUser?.getIdToken().catch(() => '');
+                if (!token) throw new Error(tr(lang, 'Login Admin diperlukan.', 'Admin login required.'));
+                const res = await fetch('/api/admin/analytics/import', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    meetings: analyticsMeetings,
+                    users: analyticsUsers,
+                    source: 'firestore-sync',
+                  }),
+                });
+                const data = (await res.json().catch(() => ({}))) as {
+                  ok?: boolean;
+                  error?: string;
+                  meetingsCount?: number;
+                  usersCount?: number;
+                  updatedAt?: number;
+                };
+                if (!res.ok || !data.ok) {
+                  throw new Error(data.error || tr(lang, 'Gagal menyinkronkan ke server.', 'Failed to sync to server.'));
+                }
+                if (typeof data.updatedAt === 'number') setServerAnalyticsUpdatedAt(data.updatedAt);
+                setServerAnalyticsNotice({
+                  type: 'ok',
+                  text: tr(
+                    lang,
+                    `Tersinkron ke server ZiiYou: ${data.meetingsCount ?? 0} rapat & ${data.usersCount ?? 0} user.`,
+                    `Synced to ZiiYou server: ${data.meetingsCount ?? 0} meetings & ${data.usersCount ?? 0} users.`,
+                  ),
+                });
+              } catch (err) {
+                setServerAnalyticsNotice({
+                  type: 'error',
+                  text: err instanceof Error ? err.message : tr(lang, 'Gagal sinkronisasi.', 'Sync failed.'),
+                });
+              } finally {
+                setServerAnalyticsBusy(false);
+              }
+            };
+
+            const handleImportJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file) return;
+              setServerAnalyticsBusy(true);
+              setServerAnalyticsNotice(null);
+              try {
+                const rawText = await file.text();
+                const parsed: unknown = JSON.parse(rawText);
+                const parsedObj =
+                  parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                    ? (parsed as { meetings?: unknown; users?: unknown })
+                    : null;
+                const parsedMeetings = parsedObj?.meetings
+                  ? Array.isArray(parsedObj.meetings)
+                    ? parsedObj.meetings
+                    : []
+                  : Array.isArray(parsed)
+                    ? parsed
+                    : [];
+                const parsedUsers = parsedObj && Array.isArray(parsedObj.users) ? parsedObj.users : [];
+                if (parsedMeetings.length === 0 && parsedUsers.length === 0) {
+                  throw new Error(tr(lang, 'Format file analytics JSON tidak valid atau kosong.', 'Invalid or empty analytics JSON file.'));
+                }
+                const token = await auth.currentUser?.getIdToken().catch(() => '');
+                if (!token) throw new Error(tr(lang, 'Login Admin diperlukan.', 'Admin login required.'));
+                const res = await fetch('/api/admin/analytics/import', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    meetings: parsedMeetings,
+                    users: parsedUsers,
+                    source: file.name,
+                  }),
+                });
+                const data = (await res.json().catch(() => ({}))) as {
+                  ok?: boolean;
+                  error?: string;
+                  meetingsCount?: number;
+                  usersCount?: number;
+                  updatedAt?: number;
+                  meetings?: MeetingRecord[];
+                  users?: UserProfileRecord[];
+                };
+                if (!res.ok || !data.ok) {
+                  throw new Error(data.error || tr(lang, 'Format file analytics JSON tidak valid.', 'Invalid analytics JSON file.'));
+                }
+                if (typeof data.updatedAt === 'number') setServerAnalyticsUpdatedAt(data.updatedAt);
+                if (Array.isArray(data.meetings)) {
+                  const mMap = new Map<string, MeetingRecord>();
+                  for (const m of data.meetings) if (m?.id) mMap.set(m.id, m);
+                  for (const m of analyticsMeetings) if (m?.id) mMap.set(m.id, m);
+                  setAnalyticsMeetings(Array.from(mMap.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+                }
+                if (Array.isArray(data.users)) {
+                  const uMap = new Map<string, UserProfileRecord>();
+                  for (const u of data.users) if (u?.uid) uMap.set(u.uid, u);
+                  for (const u of analyticsUsers) if (u?.uid) uMap.set(u.uid, u);
+                  setAnalyticsUsers(Array.from(uMap.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)));
+                }
+                setServerAnalyticsNotice({
+                  type: 'ok',
+                  text: tr(
+                    lang,
+                    `Berhasil impor ke server ZiiYou: total ${data.meetingsCount ?? 0} rapat & ${data.usersCount ?? 0} user.`,
+                    `Imported to ZiiYou server: ${data.meetingsCount ?? 0} meetings & ${data.usersCount ?? 0} users total.`,
+                  ),
+                });
+              } catch (err) {
+                setServerAnalyticsNotice({
+                  type: 'error',
+                  text: err instanceof Error ? err.message : tr(lang, 'Gagal mengimpor JSON analytics.', 'Failed to import analytics JSON.'),
+                });
+              } finally {
+                setServerAnalyticsBusy(false);
+              }
+            };
+
+            const handleExportJson = () => {
+              const payload = {
+                exportedAt: new Date().toISOString(),
+                source: 'ziiyou-analytics',
+                meetings: analyticsMeetings,
+                users: analyticsUsers,
+              };
+              const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `ziiyou-analytics-${new Date().toISOString().slice(0, 10)}.json`;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            };
+
+            const handleExportCsv = () => {
+              const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+              const lines = [
+                ['Type', 'ID', 'Title/Name', 'RoomCode', 'Status', 'Participants', 'CreatedAt', 'UpdatedAt'].map(esc).join(','),
+                ...analyticsMeetings.map((m) =>
+                  [
+                    'meeting',
+                    m.id,
+                    m.title,
+                    m.roomCode,
+                    m.status,
+                    m.participantCount || 1,
+                    m.createdAt ? new Date(m.createdAt).toISOString() : '',
+                    m.updatedAt ? new Date(m.updatedAt).toISOString() : '',
+                  ]
+                    .map(esc)
+                    .join(','),
+                ),
+                ...analyticsUsers.map((u) =>
+                  [
+                    'user',
+                    u.uid,
+                    u.displayName,
+                    '',
+                    'registered',
+                    '',
+                    u.createdAt ? new Date(u.createdAt).toISOString() : '',
+                    u.updatedAt ? new Date(u.updatedAt).toISOString() : '',
+                  ]
+                    .map(esc)
+                    .join(','),
+                ),
+              ];
+              const blob = new Blob([`\uFEFF${lines.join('\n')}`], { type: 'text/csv;charset=utf-8;' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `ziiyou-analytics-${new Date().toISOString().slice(0, 10)}.csv`;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            };
+
+            return (
             <div className="space-y-4">
               {analyticsError && (
                 <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
                   {analyticsError}
                 </div>
               )}
+
+              {/* Server Analytics Sync / Import / Export Bar */}
+              <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/45 dark:bg-indigo-950/25 p-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] text-slate-600 dark:text-zinc-300 min-w-0">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    {tr(lang, 'Sinkronisasi & Impor Data Analytics Server ZiiYou', 'ZiiYou Server Analytics Sync & Import')}
+                  </p>
+                  <p className="text-[10px] text-slate-500 dark:text-zinc-400">
+                    {serverAnalyticsUpdatedAt > 0
+                      ? `${tr(lang, 'Terakhir masuk ke server:', 'Last synced to server:')} ${new Date(serverAnalyticsUpdatedAt).toLocaleString(getDateLocale(lang))}`
+                      : tr(lang, 'Belum ada snapshot analytics yang disinkronkan ke server ZiiYou.', 'No analytics snapshot synced to ZiiYou server yet.')}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <input
+                    ref={importAnalyticsInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={(e) => void handleImportJsonFile(e)}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncToServer()}
+                    disabled={serverAnalyticsBusy}
+                    className="h-7 px-2.5 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] disabled:opacity-60 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {serverAnalyticsBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+                    <span>{tr(lang, 'Sinkron ke Server', 'Sync to Server')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importAnalyticsInputRef.current?.click()}
+                    disabled={serverAnalyticsBusy}
+                    className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Upload className="w-3 h-3" />
+                    <span>{tr(lang, 'Impor JSON', 'Import JSON')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportCsv}
+                    className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportJson}
+                    className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>JSON</span>
+                  </button>
+                </div>
+              </div>
+
+              {serverAnalyticsNotice && (
+                <div
+                  className={`p-2.5 rounded-lg border text-[11px] flex items-center gap-2 ${
+                    serverAnalyticsNotice.type === 'ok'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
+                  }`}
+                >
+                  {serverAnalyticsNotice.type === 'ok' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{serverAnalyticsNotice.text}</span>
+                </div>
+              )}
+
+              {/* 0. Kunjungan Web (Pageviews) + Baseline Input */}
+              {(() => {
+                const last14Days = Array.from({ length: 14 }, (_, idx) => {
+                  const d = new Date();
+                  d.setDate(d.getDate() - (13 - idx));
+                  const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                  return {
+                    key,
+                    label: `${d.getDate()}/${d.getMonth() + 1}`,
+                    count: webVisits?.dailyByDate?.[key] || 0,
+                  };
+                });
+                const maxDayCount = Math.max(1, ...last14Days.map((x) => x.count));
+
+                const handleSaveBaseline = async () => {
+                  setBaselineSaving(true);
+                  setServerAnalyticsNotice(null);
+                  try {
+                    const token = await auth.currentUser?.getIdToken().catch(() => '');
+                    if (!token) throw new Error(tr(lang, 'Login Admin diperlukan.', 'Admin login required.'));
+                    const val = Math.max(0, Math.floor(Number(baselineInput) || 0));
+                    const note = baselineNoteInput.trim() || 'Baseline AI Studio Analytics';
+
+                    // Save permanently to Firestore first
+                    try {
+                      const fsSaved = await saveWebVisitBaselineInFirestore(val, note);
+                      setWebVisits(fsSaved);
+                      setWebVisitsFallbackNote(false);
+                      setBaselineInput(String(fsSaved.baselineVisits));
+                      setBaselineNoteInput(fsSaved.baselineNote || '');
+                      // Best-effort sync to server cache too
+                      void fetch('/api/admin/analytics/visits/baseline', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({ baselineVisits: val, baselineNote: note }),
+                      }).catch(() => undefined);
+                      setServerAnalyticsNotice({
+                        type: 'ok',
+                        text: tr(
+                          lang,
+                          `Baseline kunjungan disimpan permanen di Firestore (${fsSaved.baselineVisits.toLocaleString()}). Total gabungan sekarang ${fsSaved.totalCombinedVisits.toLocaleString()}.`,
+                          `Visit baseline saved permanently to Firestore (${fsSaved.baselineVisits.toLocaleString()}). Combined total is now ${fsSaved.totalCombinedVisits.toLocaleString()}.`,
+                        ),
+                      });
+                      return;
+                    } catch {
+                      // Fall back to server storage if Firestore rules aren't published on ziiyou-app yet
+                    }
+
+                    const res = await fetch('/api/admin/analytics/visits/baseline', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${token}`,
+                      },
+                      body: JSON.stringify({
+                        baselineVisits: val,
+                        baselineNote: note,
+                      }),
+                    });
+                    const data = (await res.json().catch(() => ({}))) as {
+                      ok?: boolean;
+                      error?: string;
+                      visits?: WebVisitsSummary;
+                    };
+                    if (!res.ok || !data.ok || !data.visits) {
+                      throw new Error(data.error || tr(lang, 'Gagal menyimpan baseline.', 'Failed to save baseline.'));
+                    }
+                    setWebVisits({ ...data.visits, source: 'server' });
+                    setWebVisitsFallbackNote(true);
+                    setBaselineInput(String(data.visits.baselineVisits));
+                    setBaselineNoteInput(data.visits.baselineNote || '');
+                    setServerAnalyticsNotice({
+                      type: 'ok',
+                      text: tr(
+                        lang,
+                        `Baseline tersimpan sementara di server (${data.visits.baselineVisits.toLocaleString()}). Perbarui Firestore Rules di ziiyou-app agar permanen.`,
+                        `Baseline saved temporarily on server (${data.visits.baselineVisits.toLocaleString()}). Update Firestore Rules on ziiyou-app to make it permanent.`,
+                      ),
+                    });
+                  } catch (err) {
+                    setServerAnalyticsNotice({
+                      type: 'error',
+                      text: err instanceof Error ? err.message : tr(lang, 'Gagal menyimpan baseline.', 'Failed to save baseline.'),
+                    });
+                  } finally {
+                    setBaselineSaving(false);
+                  }
+                };
+
+                return (
+                  <div className="rounded-xl border border-teal-200 dark:border-teal-800/70 bg-teal-50/40 dark:bg-teal-950/20 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-1.5">
+                          <Globe className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                          <span>{tr(lang, 'Kunjungan Web (Pageviews)', 'Web Visits (Pageviews)')}</span>
+                          {webVisits?.source === 'firestore' && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[9px] font-semibold">
+                              {tr(lang, 'Permanen (Firestore)', 'Permanent (Firestore)')}
+                            </span>
+                          )}
+                          {webVisitsFallbackNote && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[9px] font-semibold">
+                              {tr(lang, 'Mode Sementara — Perbarui Firestore Rules', 'Temporary — Update Firestore Rules')}
+                            </span>
+                          )}
+                        </h3>
+                        <p className="text-[10px] text-slate-500 dark:text-zinc-400">
+                          {tr(
+                            lang,
+                            'Dihitung otomatis tiap sesi baru yang membuka ZiiYou + baseline manual dari AI Studio Analytics.',
+                            'Automatically counts every new browser session opening ZiiYou + manual baseline from AI Studio Analytics.',
+                          )}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <div className="rounded-lg bg-white/90 dark:bg-zinc-900/80 border border-slate-200 dark:border-zinc-800 p-2.5">
+                        <p className="text-[10px] text-slate-500 dark:text-zinc-400">{tr(lang, 'Total Kunjungan', 'Total Visits')}</p>
+                        <p className="text-lg font-bold text-teal-700 dark:text-teal-300 tabular-nums">
+                          {(webVisits?.totalCombinedVisits ?? 0).toLocaleString()}
+                        </p>
+                      </div>
+                      <div className="rounded-lg bg-white/90 dark:bg-zinc-900/80 border border-slate-200 dark:border-zinc-800 p-2.5">
+                        <p className="text-[10px] text-slate-500 dark:text-zinc-400">{tr(lang, 'Hari Ini', 'Today')}</p>
+                        <p className="text-lg font-bold text-slate-900 dark:text-white tabular-nums">
+                          {(webVisits?.todayVisits ?? 0).toLocaleString()}
+                        </p>
+                      </div>
+                      <div className="rounded-lg bg-white/90 dark:bg-zinc-900/80 border border-slate-200 dark:border-zinc-800 p-2.5">
+                        <p className="text-[10px] text-slate-500 dark:text-zinc-400">{tr(lang, 'Bulan Ini', 'This Month')}</p>
+                        <p className="text-lg font-bold text-slate-900 dark:text-white tabular-nums">
+                          {(webVisits?.monthVisits ?? 0).toLocaleString()}
+                        </p>
+                      </div>
+                      <div className="rounded-lg bg-white/90 dark:bg-zinc-900/80 border border-slate-200 dark:border-zinc-800 p-2.5">
+                        <p className="text-[10px] text-slate-500 dark:text-zinc-400">{tr(lang, 'Kunjungan Baru (Live)', 'Live Recorded')}</p>
+                        <p className="text-lg font-bold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                          {(webVisits?.totalLiveVisits ?? 0).toLocaleString()}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Mini 14-day bar chart */}
+                    <div className="pt-1">
+                      <div className="grid grid-cols-14 gap-1 items-end h-14 border-b border-slate-200 dark:border-zinc-800 pb-1">
+                        {last14Days.map((day) => {
+                          const h = day.count > 0 ? Math.max(12, Math.round((day.count / maxDayCount) * 100)) : 4;
+                          return (
+                            <div
+                              key={day.key}
+                              title={`${day.key}: ${day.count}`}
+                              className="h-full flex items-end justify-center"
+                            >
+                              <div
+                                style={{ height: `${h}%` }}
+                                className={`w-full rounded-t-xs ${
+                                  day.count > 0 ? 'bg-teal-500 dark:bg-teal-400' : 'bg-slate-200 dark:bg-zinc-800'
+                                }`}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="flex justify-between text-[9px] text-slate-400 pt-0.5 font-mono">
+                        <span>{last14Days[0]?.label}</span>
+                        <span>{tr(lang, '14 hari terakhir', 'Last 14 days')}</span>
+                        <span>{last14Days[13]?.label}</span>
+                      </div>
+                    </div>
+
+                    {/* Baseline input from AI Studio Analytics */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-teal-200/60 dark:border-teal-900/60">
+                      <input
+                        type="number"
+                        min={0}
+                        value={baselineInput}
+                        onChange={(e) => setBaselineInput(e.target.value)}
+                        placeholder={tr(lang, 'Baseline (mis. angka AI Studio)', 'Baseline (e.g. AI Studio total)')}
+                        className="h-7 w-40 px-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] text-slate-800 dark:text-slate-100 tabular-nums focus:outline-none focus:border-teal-500"
+                      />
+                      <input
+                        type="text"
+                        value={baselineNoteInput}
+                        onChange={(e) => setBaselineNoteInput(e.target.value)}
+                        placeholder={tr(lang, 'Catatan (opsional)', 'Note (optional)')}
+                        maxLength={120}
+                        className="h-7 flex-1 min-w-[140px] px-2 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] text-slate-800 dark:text-slate-100 focus:outline-none focus:border-teal-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveBaseline()}
+                        disabled={baselineSaving}
+                        className="h-7 px-3 rounded-lg bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        {baselineSaving ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                        <span>{tr(lang, 'Simpan Baseline', 'Save Baseline')}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 1. Ringkasan Selama Ini (All-Time KPIs) */}
               <div className="space-y-2">
@@ -2679,7 +3260,8 @@ export const AdminModal: React.FC<AdminModalProps> = ({
                 )}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {activeTab === 'settings' && (
             <>
@@ -2816,6 +3398,9 @@ export const AdminModal: React.FC<AdminModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* Google Drive 24h Recording Storage Card (supportziiyou@gmail.com) */}
+          <GoogleDriveCard lang={lang} />
 
           {/* LiveKit SFU Configuration Card (Large Meetings Scalability) */}
           <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/45 dark:bg-indigo-950/30 p-4 space-y-3">

@@ -1,0 +1,512 @@
+name: Build Android App (.apk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: 'URL Website Aplikasi (contoh: https://ziiyou.web.id)'
+        required: false
+        default: 'https://ziiyou.web.id'
+      app_name:
+        description: 'Nama Aplikasi Android'
+        required: false
+        default: 'ziiyou!!'
+      package_id:
+        description: 'Package ID Android (contoh: id.web.ziiyou.app)'
+        required: false
+        default: 'id.web.ziiyou.app'
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '.github/workflows/build-apk.yml'
+      - 'assets/icon.png'
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Android WebView project
+        env:
+          INPUT_URL: ${{ github.event.inputs.app_url }}
+          INPUT_NAME: ${{ github.event.inputs.app_name }}
+          INPUT_PKG: ${{ github.event.inputs.package_id }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import os
+          import re
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          app_url = (os.environ.get("INPUT_URL") or "https://ziiyou.web.id").strip()
+          app_name = (os.environ.get("INPUT_NAME") or "ziiyou!!").strip()
+          pkg = (os.environ.get("INPUT_PKG") or "id.web.ziiyou.app").strip()
+
+          parsed = urlparse(app_url)
+          if parsed.scheme not in ("https", "http") or not parsed.netloc:
+              raise SystemExit(f"Invalid app_url: {app_url}")
+          if not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", pkg):
+              raise SystemExit(f"Invalid package_id: {pkg}")
+
+          allowed_host = (parsed.hostname or "").lower()
+          root = Path("apk-project")
+          java_dir = root / "app" / "src" / "main" / "java" / Path(*pkg.split("."))
+          res_values = root / "app" / "src" / "main" / "res" / "values"
+          res_drawable = root / "app" / "src" / "main" / "res" / "drawable"
+          java_dir.mkdir(parents=True, exist_ok=True)
+          res_values.mkdir(parents=True, exist_ok=True)
+          res_drawable.mkdir(parents=True, exist_ok=True)
+
+          (root / "settings.gradle").write_text(
+              """pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ZiiYouApp"
+          include ':app'
+          """,
+              encoding="utf-8",
+          )
+
+          (root / "build.gradle").write_text(
+              """plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          """,
+              encoding="utf-8",
+          )
+
+          (root / "gradle.properties").write_text(
+              """org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          """,
+              encoding="utf-8",
+          )
+
+          (root / "app" / "build.gradle").write_text(
+              f"""plugins {{
+              id 'com.android.application'
+          }}
+
+          android {{
+              namespace '{pkg}'
+              compileSdk 34
+
+              defaultConfig {{
+                  applicationId '{pkg}'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0.0'
+              }}
+
+              buildTypes {{
+                  debug {{
+                      minifyEnabled false
+                  }}
+                  release {{
+                      minifyEnabled false
+                  }}
+              }}
+
+              compileOptions {{
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }}
+          }}
+          """,
+              encoding="utf-8",
+          )
+
+          xml_name = html.escape(app_name, quote=True)
+          (res_values / "strings.xml").write_text(
+              f"""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">{xml_name}</string>
+          </resources>
+          """,
+              encoding="utf-8",
+          )
+
+          (res_drawable / "ic_launcher.xml").write_text(
+              """<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#6D5CE7" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M28,34h52l-26,20h-26z"/>
+              <path android:fillColor="#34D399" android:pathData="M54,54h26v20h-52z"/>
+          </vector>
+          """,
+              encoding="utf-8",
+          )
+
+          (root / "app" / "src" / "main" / "AndroidManifest.xml").write_text(
+              """<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+                  android:usesCleartextTraffic="false">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """,
+              encoding="utf-8",
+          )
+
+          java_url = app_url.replace("\\", "\\\\").replace('"', '\\"')
+          java_host = allowed_host.replace("\\", "\\\\").replace('"', '\\"')
+
+          (java_dir / "MainActivity.java").write_text(
+              f"""package {pkg};
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.DownloadManager;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.webkit.CookieManager;
+          import android.webkit.DownloadListener;
+          import android.webkit.PermissionRequest;
+          import android.webkit.URLUtil;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.FrameLayout;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends Activity {{
+              private static final String APP_URL = "{java_url}";
+              private static final String ALLOWED_HOST = "{java_host}";
+              private static final int REQ_MEDIA_PERMS = 1001;
+              private static final int REQ_FILE_CHOOSER = 1002;
+
+              private WebView webView;
+              private FrameLayout container;
+              private View customView;
+              private WebChromeClient.CustomViewCallback customViewCallback;
+              private ValueCallback<Uri[]> filePathCallback;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {{
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  container = new FrameLayout(this);
+                  webView = new WebView(this);
+                  container.addView(webView, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT
+                  ));
+                  setContentView(container);
+
+                  configureWebView();
+                  requestNeededPermissions();
+
+                  if (savedInstanceState != null) {{
+                      webView.restoreState(savedInstanceState);
+                  }} else {{
+                      webView.loadUrl(APP_URL);
+                  }}
+              }}
+
+              private void requestNeededPermissions() {{
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+                  List<String> needed = new ArrayList<>();
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {{
+                      needed.add(Manifest.permission.CAMERA);
+                  }}
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {{
+                      needed.add(Manifest.permission.RECORD_AUDIO);
+                  }}
+                  if (Build.VERSION.SDK_INT >= 31 &&
+                      checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {{
+                      needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+                  }}
+                  if (!needed.isEmpty()) {{
+                      requestPermissions(needed.toArray(new String[0]), REQ_MEDIA_PERMS);
+                  }}
+              }}
+
+              private boolean isAllowedHost(String host) {{
+                  if (host == null) return false;
+                  String h = host.toLowerCase();
+                  return h.equals(ALLOWED_HOST)
+                      || h.endsWith("." + ALLOWED_HOST)
+                      || h.equals("accounts.google.com")
+                      || h.endsWith(".firebaseapp.com")
+                      || h.endsWith(".web.app");
+              }}
+
+              private void configureWebView() {{
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(true);
+                  s.setSupportMultipleWindows(false);
+                  s.setLoadWithOverviewMode(true);
+                  s.setUseWideViewPort(true);
+                  s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+
+                  CookieManager.getInstance().setAcceptCookie(true);
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+
+                  webView.setWebViewClient(new WebViewClient() {{
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {{
+                          Uri uri = request.getUrl();
+                          String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+                          if (("https".equals(scheme) || "http".equals(scheme)) && isAllowedHost(uri.getHost())) {{
+                              return false;
+                          }}
+                          try {{
+                              startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                          }} catch (Exception ignored) {{}}
+                          return true;
+                      }}
+                  }});
+
+                  webView.setWebChromeClient(new WebChromeClient() {{
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {{
+                          runOnUiThread(() -> {{
+                              Uri origin = request.getOrigin();
+                              if (origin != null && isAllowedHost(origin.getHost())) {{
+                                  List<String> granted = new ArrayList<>();
+                                  for (String res : request.getResources()) {{
+                                      if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                                          || PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {{
+                                          granted.add(res);
+                                      }}
+                                  }}
+                                  if (!granted.isEmpty()) {{
+                                      request.grant(granted.toArray(new String[0]));
+                                      return;
+                                  }}
+                              }}
+                              request.deny();
+                          }});
+                      }}
+
+                      @Override
+                      public boolean onShowFileChooser(
+                          WebView view,
+                          ValueCallback<Uri[]> callback,
+                          FileChooserParams params
+                      ) {{
+                          if (filePathCallback != null) {{
+                              filePathCallback.onReceiveValue(null);
+                          }}
+                          filePathCallback = callback;
+                          Intent intent = params.createIntent();
+                          try {{
+                              startActivityForResult(intent, REQ_FILE_CHOOSER);
+                          }} catch (Exception e) {{
+                              filePathCallback = null;
+                              return false;
+                          }}
+                          return true;
+                      }}
+
+                      @Override
+                      public void onShowCustomView(View view, CustomViewCallback callback) {{
+                          if (customView != null) {{
+                              callback.onCustomViewHidden();
+                              return;
+                          }}
+                          customView = view;
+                          customViewCallback = callback;
+                          webView.setVisibility(View.GONE);
+                          container.addView(view, new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.MATCH_PARENT
+                          ));
+                      }}
+
+                      @Override
+                      public void onHideCustomView() {{
+                          if (customView == null) return;
+                          container.removeView(customView);
+                          customView = null;
+                          webView.setVisibility(View.VISIBLE);
+                          if (customViewCallback != null) {{
+                              customViewCallback.onCustomViewHidden();
+                              customViewCallback = null;
+                          }}
+                      }}
+                  }});
+
+                  webView.setDownloadListener(new DownloadListener() {{
+                      @Override
+                      public void onDownloadStart(
+                          String url,
+                          String userAgent,
+                          String contentDisposition,
+                          String mimeType,
+                          long contentLength
+                      ) {{
+                          try {{
+                              DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                              req.setMimeType(mimeType);
+                              String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                              req.setTitle(fileName);
+                              req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                              req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                              DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                              if (dm != null) dm.enqueue(req);
+                          }} catch (Exception ignored) {{
+                              try {{
+                                  startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                              }} catch (Exception ignored2) {{}}
+                          }}
+                      }}
+                  }});
+              }}
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {{
+                  if (requestCode == REQ_FILE_CHOOSER && filePathCallback != null) {{
+                      Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                      filePathCallback.onReceiveValue(results);
+                      filePathCallback = null;
+                      return;
+                  }}
+                  super.onActivityResult(requestCode, resultCode, data);
+              }}
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {{
+                  super.onSaveInstanceState(outState);
+                  webView.saveState(outState);
+              }}
+
+              @Override
+              public void onBackPressed() {{
+                  if (customView != null) {{
+                      webView.getWebChromeClient().onHideCustomView();
+                  }} else if (webView.canGoBack()) {{
+                      webView.goBack();
+                  }} else {{
+                      super.onBackPressed();
+                  }}
+              }}
+
+              @Override
+              protected void onDestroy() {{
+                  if (webView != null) {{
+                      webView.destroy();
+                  }}
+                  super.onDestroy();
+              }}
+          }}
+          """,
+              encoding="utf-8",
+          )
+          print(f"Generated Android project for {app_name} ({pkg}) -> {app_url}")
+          PY
+
+      - name: Copy custom launcher icon if present
+        run: |
+          if [ -f assets/icon.png ]; then
+            mkdir -p apk-project/app/src/main/res/mipmap-xxxhdpi
+            cp assets/icon.png apk-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+            sed -i 's/@drawable\/ic_launcher/@mipmap\/ic_launcher/g' apk-project/app/src/main/AndroidManifest.xml
+            echo "Pakai ikon assets/icon.png"
+          else
+            echo "assets/icon.png tidak ada, pakai ikon vector ZiiYou bawaan"
+          fi
+
+      - name: Build Android APK
+        working-directory: apk-project
+        run: gradle assembleDebug --no-daemon
+
+      - name: Collect APK output
+        run: |
+          mkdir -p output
+          cp apk-project/app/build/outputs/apk/debug/app-debug.apk output/ZiiYou-App.apk
+          ls -lh output/ZiiYou-App.apk
+
+      - name: Upload Android App (.apk) Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ziiyou-Android-APK
+          path: output/ZiiYou-App.apk
+          retention-days: 14

@@ -51,12 +51,12 @@ export const VideoTile: React.FC<VideoTileProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [trackRevision, setTrackRevision] = React.useState(0);
-  const audioLevel = useAudioLevel(stream, micOn, mediaRevision);
+  const audioLevel = useAudioLevel(stream, micOn, mediaRevision + trackRevision);
   const isSpeaking = micOn && audioLevel > 0.14;
 
   const hasLiveVideo =
     Boolean(stream) &&
-    (isLocal ? camOn : (camOn || Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)))) &&
+    camOn &&
     Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled));
 
   useEffect(() => {

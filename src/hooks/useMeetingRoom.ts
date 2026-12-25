@@ -60,6 +60,7 @@ interface UseMeetingRoomOptions {
   isCreator?: boolean;
   userUid?: string;
   onRoomEnded?: (byName?: string) => void;
+  onHostMediaForced?: (action: 'mute-mic' | 'disable-cam', byName?: string) => void;
 }
 
 interface PeerStatsSnapshot {
@@ -272,6 +273,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     isCreator = false,
     userUid = '',
     onRoomEnded,
+    onHostMediaForced,
   } = options;
 
   const isCreatorRef = useRef(isCreator);
@@ -280,15 +282,20 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
   userUidRef.current = userUid;
   const onRoomEndedRef = useRef(onRoomEnded);
   onRoomEndedRef.current = onRoomEnded;
+  const onHostMediaForcedRef = useRef(onHostMediaForced);
+  onHostMediaForcedRef.current = onHostMediaForced;
 
   const langRef = useRef<AppLang>(lang);
   langRef.current = lang;
 
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [hostPeerId, setHostPeerId] = useState<string | null>(null);
+  const hostPeerIdRef = useRef<string | null>(null);
+  hostPeerIdRef.current = hostPeerId;
   const [relayedScreen, setRelayedScreen] = useState<RelayedScreenFrame | null>(null);
   const [sharedSnapshot, setSharedSnapshot] = useState<SharedSnapshot | null>(null);
   const [sharedDocument, setSharedDocument] = useState<SharedDocumentMeta | null>(null);
+  const [sharedDocuments, setSharedDocuments] = useState<SharedDocumentMeta[]>([]);
   const [presentationLayout, setPresentationLayoutState] = useState<PresentationLayoutMode>('auto');
   const [presentationViewport, setPresentationViewportState] = useState<PresentationViewport>(
     DEFAULT_PRESENTATION_VIEWPORT,
@@ -378,6 +385,8 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
   localNetworkQualityRef.current = localNetworkQuality;
   const sharedDocumentRef = useRef<SharedDocumentMeta | null>(sharedDocument);
   sharedDocumentRef.current = sharedDocument;
+  const sharedDocumentsRef = useRef<SharedDocumentMeta[]>(sharedDocuments);
+  sharedDocumentsRef.current = sharedDocuments;
   const sharedSnapshotRef = useRef<SharedSnapshot | null>(sharedSnapshot);
   sharedSnapshotRef.current = sharedSnapshot;
 
@@ -527,6 +536,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           }
         } else {
           try {
+            void peerState.camVideoSender.replaceTrack(null).catch(() => undefined);
             pc.removeTrack(peerState.camVideoSender);
           } catch {
             // ignore
@@ -595,14 +605,23 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
 
       const rawMicAudio =
         localCamStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null;
+      const shouldMicBeOn = latestStatusRef.current.micOn;
+      if (rawMicAudio) {
+        rawMicAudio.enabled = shouldMicBeOn;
+      }
 
       if (peerState && peerState.micAudioSender && pc.getSenders().includes(peerState.micAudioSender)) {
-        if (rawMicAudio) {
+        if (rawMicAudio && shouldMicBeOn) {
           if (peerState.micAudioSender.track?.id !== rawMicAudio.id) {
             void peerState.micAudioSender.replaceTrack(rawMicAudio).catch(() => undefined);
           }
+        } else if (rawMicAudio) {
+          if (peerState.micAudioSender.track !== null) {
+            void peerState.micAudioSender.replaceTrack(null).catch(() => undefined);
+          }
         } else {
           try {
+            void peerState.micAudioSender.replaceTrack(null).catch(() => undefined);
             pc.removeTrack(peerState.micAudioSender);
           } catch {
             // ignore
@@ -621,11 +640,19 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
         let sender: RTCRtpSender;
         if (reusableAudioTransceiver) {
           reusableAudioTransceiver.direction = 'sendrecv';
-          void reusableAudioTransceiver.sender.replaceTrack(rawMicAudio).catch(() => undefined);
+          void reusableAudioTransceiver.sender
+            .replaceTrack(shouldMicBeOn ? rawMicAudio : null)
+            .catch(() => undefined);
           reusableAudioTransceiver.sender.setStreams?.(localCamStream);
           sender = reusableAudioTransceiver.sender;
-        } else {
+        } else if (shouldMicBeOn) {
           sender = pc.addTrack(rawMicAudio, localCamStream);
+        } else {
+          const tx = pc.addTransceiver('audio', {
+            direction: 'sendrecv',
+            streams: [localCamStream],
+          });
+          sender = tx.sender;
         }
         if (peerState) peerState.micAudioSender = sender;
       }
@@ -775,7 +802,17 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
             });
           }
         } catch {
-          // ignore transient negotiation errors
+          peerState.needsNegotiation = true;
+          window.setTimeout(() => {
+            if (
+              peersRef.current.get(remotePeerId) === peerState &&
+              pc.signalingState === 'stable' &&
+              peerState.needsNegotiation &&
+              pc.connectionState !== 'closed'
+            ) {
+              void startOffer();
+            }
+          }, 350);
         } finally {
           peerState.makingOffer = false;
         }
@@ -976,6 +1013,11 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       for (const pub of rp.trackPublications.values()) {
         const track = pub.track;
         if (!pub.isSubscribed || !track) continue;
+        // Only hide muted cameras here; keep mic tracks attached so transient DTX/mute flickers
+        // never rebuild the <audio> element mid-sentence (OffscreenAudioSink enforces muted={!micOn}).
+        if (pub.isMuted && pub.source === Track.Source.Camera) {
+          continue;
+        }
         const mst = track.mediaStreamTrack;
         if (!mst || mst.readyState !== 'live') continue;
         if (
@@ -1084,6 +1126,9 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           }
         };
 
+        if (desiredCam) {
+          desiredCam.enabled = true;
+        }
         await syncSource(Track.Source.Camera, desiredCam, {
           source: Track.Source.Camera,
           simulcast: true,
@@ -1092,12 +1137,51 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
             maxFramerate: 24,
           },
         });
+        const camPub = lp.getTrackPublication(Track.Source.Camera);
+        if (desiredCam && camPub?.track && camPub.isMuted) {
+          await camPub.track.unmute().catch(() => undefined);
+        }
 
-        await syncSource(Track.Source.Microphone, desiredMic, {
-          source: Track.Source.Microphone,
-          dtx: true,
-          red: true,
-        });
+        const shouldMicBeOn = latestStatusRef.current.micOn;
+        const micPub = lp.getTrackPublication(Track.Source.Microphone);
+        if (desiredMic) {
+          desiredMic.enabled = shouldMicBeOn;
+          if (micPub?.track) {
+            if (micPub.track.mediaStreamTrack !== desiredMic) {
+              try {
+                await micPub.track.replaceTrack(desiredMic, true);
+              } catch {
+                await lp.unpublishTrack(micPub.track, false).catch(() => undefined);
+              }
+            }
+          }
+          const activePub = lp.getTrackPublication(Track.Source.Microphone);
+          if (!activePub?.track) {
+            await lp
+              .publishTrack(desiredMic, {
+                source: Track.Source.Microphone,
+                dtx: true,
+                red: true,
+              })
+              .catch(() => undefined);
+          }
+          const finalPub = lp.getTrackPublication(Track.Source.Microphone);
+          if (finalPub?.track) {
+            if (shouldMicBeOn) {
+              desiredMic.enabled = true;
+              if (finalPub.isMuted) {
+                await finalPub.track.unmute().catch(() => undefined);
+              }
+            } else {
+              desiredMic.enabled = false;
+              if (!finalPub.isMuted) {
+                await finalPub.track.mute().catch(() => undefined);
+              }
+            }
+          }
+        } else if (micPub?.track) {
+          await lp.unpublishTrack(micPub.track, false).catch(() => undefined);
+        }
 
         await syncSource(Track.Source.ScreenShare, desiredScreenVideo, {
           source: Track.Source.ScreenShare,
@@ -1402,6 +1486,20 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           syncLiveKitSubscriptions();
           syncLiveKitLocalTracks();
           rebuildLiveKitRemoteStreams();
+          if (!lkRoom.canPlaybackAudio) {
+            void lkRoom
+              .startAudio()
+              .then(() => {
+                if (livekitRoomRef.current === lkRoom) {
+                  setAudioPlaybackBlocked(!lkRoom.canPlaybackAudio);
+                }
+              })
+              .catch(() => {
+                if (livekitRoomRef.current === lkRoom) {
+                  setAudioPlaybackBlocked(true);
+                }
+              });
+          }
         });
 
         lkRoom.on(RoomEvent.Disconnected, () => {
@@ -1509,7 +1607,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     for (const [remotePeerId, peerState] of peersRef.current.entries()) {
       syncLocalTracksToPeer(remotePeerId, peerState.pc);
     }
-  }, [joined, sfuActive, localStream, localScreenStream, mediaRevision, syncLiveKitLocalTracks, syncLocalTracksToPeer]);
+  }, [joined, sfuActive, camOn, micOn, localStream, localScreenStream, mediaRevision, syncLiveKitLocalTracks, syncLocalTracksToPeer]);
 
   // Dynamically update camera sender bitrate & framerate automatically based on internet speed without hardware restart
   useEffect(() => {
@@ -1723,6 +1821,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       setRelayedScreen(null);
       setSharedSnapshot(null);
       setSharedDocument(null);
+      setSharedDocuments([]);
       setPresentationLayoutState('auto');
       setPresentationViewportState(DEFAULT_PRESENTATION_VIEWPORT);
       setAnnotations([]);
@@ -1910,7 +2009,15 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           setHostPeerId(typeof msg.hostPeerId === 'string' ? msg.hostPeerId : null);
           setRelayedScreen((msg.screenRelay as RelayedScreenFrame | null) || null);
           setSharedSnapshot((msg.sharedSnapshot as SharedSnapshot | null) || null);
-          setSharedDocument((msg.sharedDocument as SharedDocumentMeta | null) || null);
+          const initialDoc = (msg.sharedDocument as SharedDocumentMeta | null) || null;
+          setSharedDocument(initialDoc);
+          setSharedDocuments(
+            Array.isArray(msg.sharedDocuments)
+              ? (msg.sharedDocuments as SharedDocumentMeta[])
+              : initialDoc
+                ? [initialDoc]
+                : [],
+          );
           const layout = msg.presentationLayout;
           if (layout === 'auto' || layout === 'side-by-side' || layout === 'top-bottom') {
             setPresentationLayoutState(layout);
@@ -2076,10 +2183,20 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           setRelayedScreen(null);
           setSharedSnapshot(null);
           setSharedDocument(null);
+          setSharedDocuments([]);
           setRemoteScreenStreams(new Map());
           setRemoteStreams(new Map());
           const byName = typeof msg.byName === 'string' ? msg.byName : undefined;
           onRoomEndedRef.current?.(byName);
+          return;
+        }
+
+        if (type === 'host:media-forced') {
+          const action =
+            msg.action === 'mute-mic' || msg.action === 'disable-cam' ? msg.action : null;
+          if (!action) return;
+          const byName = typeof msg.byName === 'string' ? msg.byName : undefined;
+          onHostMediaForcedRef.current?.(action, byName);
           return;
         }
 
@@ -2154,9 +2271,22 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
 
         if (type === 'document:updated') {
           const doc = (msg.document as SharedDocumentMeta | null) || null;
+          const nextDocs = Array.isArray(msg.documents)
+            ? (msg.documents as SharedDocumentMeta[])
+            : doc
+              ? [doc]
+              : [];
+          const prevIds = new Set(sharedDocumentsRef.current.map((d) => d.id));
+          const nextIds = new Set(nextDocs.map((d) => d.id));
+          const removedIds = Array.from(prevIds).filter((id) => !nextIds.has(id));
           setSharedDocument(doc);
-          if (!doc) {
+          setSharedDocuments(nextDocs);
+          if (!doc && nextDocs.length === 0) {
             setAnnotations((prev) => prev.filter((s) => !s.scopeKey.startsWith('doc:')));
+          } else if (removedIds.length > 0) {
+            setAnnotations((prev) =>
+              prev.filter((s) => !removedIds.some((rid) => s.scopeKey.startsWith(`doc:${rid}:`))),
+            );
           }
           return;
         }
@@ -2167,6 +2297,9 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           if (Number.isInteger(currentPage)) {
             setSharedDocument((prev) =>
               prev && prev.id === docId ? { ...prev, currentPage } : prev,
+            );
+            setSharedDocuments((prev) =>
+              prev.map((d) => (d.id === docId ? { ...d, currentPage } : d)),
             );
           }
           return;
@@ -2369,6 +2502,16 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
           syncLiveKitSubscriptions();
           syncLiveKitLocalTracks();
           rebuildLiveKitRemoteStreams();
+          if (!lkRoom.canPlaybackAudio) {
+            void lkRoom
+              .startAudio()
+              .then(() => {
+                if (livekitRoomRef.current === lkRoom) {
+                  setAudioPlaybackBlocked(!lkRoom.canPlaybackAudio);
+                }
+              })
+              .catch(() => undefined);
+          }
         }
       } else {
         for (const peerState of peersRef.current.values()) {
@@ -2496,6 +2639,9 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
       setSharedDocument((prev) =>
         prev && prev.id === docId ? { ...prev, currentPage: pageIndex } : prev,
       );
+      setSharedDocuments((prev) =>
+        prev.map((d) => (d.id === docId ? { ...d, currentPage: pageIndex } : d)),
+      );
       setPresentationViewportState(DEFAULT_PRESENTATION_VIEWPORT);
       sendWs({
         type: 'document:page',
@@ -2506,15 +2652,51 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     [peerId, sendWs],
   );
 
-  const clearDocument = useCallback(() => {
-    const curDoc = sharedDocumentRef.current;
-    if (curDoc && curDoc.senderId !== peerId) return;
-    setSharedDocument(null);
-    setPresentationLayoutState('auto');
-    setPresentationViewportState(DEFAULT_PRESENTATION_VIEWPORT);
-    setAnnotations((prev) => prev.filter((s) => !s.scopeKey.startsWith('doc:')));
-    sendWs({ type: 'document:clear' });
-  }, [peerId, sendWs]);
+  const switchDocument = useCallback(
+    (docId: string) => {
+      if (!docId) return;
+      const target = sharedDocumentsRef.current.find((d) => d.id === docId);
+      if (target) {
+        setSharedDocument(target);
+        setPresentationViewportState(DEFAULT_PRESENTATION_VIEWPORT);
+      }
+      sendWs({ type: 'document:switch', docId });
+    },
+    [sendWs],
+  );
+
+  const clearDocument = useCallback(
+    (docId?: string) => {
+      const targetDocId = typeof docId === 'string' && docId.trim() ? docId.trim() : undefined;
+      const isHost = hostPeerIdRef.current === peerId;
+      if (targetDocId) {
+        const target = sharedDocumentsRef.current.find((d) => d.id === targetDocId);
+        if (target && target.senderId !== peerId && !isHost) return;
+        const remaining = sharedDocumentsRef.current.filter((d) => d.id !== targetDocId);
+        const curDoc = sharedDocumentRef.current;
+        setSharedDocuments(remaining);
+        if (!curDoc || curDoc.id === targetDocId) {
+          setSharedDocument(remaining.length > 0 ? remaining[remaining.length - 1] : null);
+          setPresentationViewportState(DEFAULT_PRESENTATION_VIEWPORT);
+          if (remaining.length === 0) {
+            setPresentationLayoutState('auto');
+          }
+        }
+        setAnnotations((prev) => prev.filter((s) => !s.scopeKey.startsWith(`doc:${targetDocId}:`)));
+        sendWs({ type: 'document:clear', docId: targetDocId });
+        return;
+      }
+      const curDoc = sharedDocumentRef.current;
+      if (curDoc && curDoc.senderId !== peerId && !isHost) return;
+      setSharedDocument(null);
+      setSharedDocuments([]);
+      setPresentationLayoutState('auto');
+      setPresentationViewportState(DEFAULT_PRESENTATION_VIEWPORT);
+      setAnnotations((prev) => prev.filter((s) => !s.scopeKey.startsWith('doc:')));
+      sendWs({ type: 'document:clear' });
+    },
+    [peerId, sendWs],
+  );
 
   const setPresentationLayout = useCallback(
     (layout: PresentationLayoutMode) => {
@@ -2658,6 +2840,18 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     sendWs({ type: 'room:end-all', isCreator: isCreatorRef.current });
   }, [sendWs]);
 
+  const controlParticipantMedia = useCallback(
+    (targetPeerId: string, action: 'mute-mic' | 'disable-cam') => {
+      if (!targetPeerId || targetPeerId === peerId) return;
+      sendWs({
+        type: 'host:control-participant',
+        targetPeerId,
+        action,
+      });
+    },
+    [peerId, sendWs],
+  );
+
   const updateVisiblePeers = useCallback(
     (visibleIds: string[]) => {
       const normalized = Array.from(new Set(visibleIds.filter((id) => id && id !== peerId))).sort();
@@ -2709,7 +2903,9 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     relayedScreen,
     sharedSnapshot,
     sharedDocument,
+    sharedDocuments,
     setSharedDocument,
+    setSharedDocuments,
     presentationLayout,
     presentationViewport,
     setPresentationLayout,
@@ -2733,6 +2929,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     shareSnapshot,
     clearSnapshot,
     setDocumentPage,
+    switchDocument,
     clearDocument,
     addAnnotationStroke,
     removeAnnotationStroke,
@@ -2742,6 +2939,7 @@ export function useMeetingRoom(options: UseMeetingRoomOptions) {
     sendScreenRelayFrame,
     stopScreenRelay,
     endMeetingForAll,
+    controlParticipantMedia,
     updateVisiblePeers,
   };
 }

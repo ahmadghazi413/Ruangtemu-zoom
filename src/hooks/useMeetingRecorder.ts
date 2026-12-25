@@ -29,6 +29,7 @@ interface RecordingInputs {
   localPeerId: string;
   localName: string;
   localCamOn: boolean;
+  localMicOn?: boolean;
   localStream: MediaStream | null;
   localScreenStream: MediaStream | null;
   relayedScreen?: RelayedScreenFrame | null;
@@ -314,7 +315,9 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const mixerDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
-  const connectedAudioSourcesRef = useRef<Map<string, MediaStreamAudioSourceNode>>(new Map());
+  const connectedAudioSourcesRef = useRef<
+    Map<string, { node: MediaStreamAudioSourceNode; trackKey: string }>
+  >(new Map());
   const videoElementsRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const snapshotImgRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
   const relayImgRef = useRef<{ url: string; img: HTMLImageElement; readyImg: HTMLImageElement | null } | null>(null);
@@ -417,30 +420,53 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
     if (!audioCtx || !dest) return;
 
     const current = inputsRef.current;
-    const activeStreams = new Map<string, MediaStream>();
+    const activeEntries = new Map<string, { tracks: MediaStreamTrack[]; trackKey: string }>();
 
-    if (current.localStream && current.localStream.getAudioTracks().some((t) => t.enabled && t.readyState === 'live')) {
-      activeStreams.set('local-mic', current.localStream);
+    const localAudioTracks = current.localStream
+      ? current.localStream.getAudioTracks().filter((t) => t.enabled && t.readyState === 'live')
+      : [];
+    if (current.localMicOn !== false && localAudioTracks.length > 0) {
+      activeEntries.set('local-mic', {
+        tracks: localAudioTracks,
+        trackKey: localAudioTracks.map((t) => t.id).sort().join('|'),
+      });
     }
-    if (current.localScreenStream && current.localScreenStream.getAudioTracks().some((t) => t.readyState === 'live')) {
-      activeStreams.set('local-screen', current.localScreenStream);
+    const localScreenAudio = current.localScreenStream
+      ? current.localScreenStream.getAudioTracks().filter((t) => t.readyState === 'live')
+      : [];
+    if (localScreenAudio.length > 0) {
+      activeEntries.set('local-screen', {
+        tracks: localScreenAudio,
+        trackKey: localScreenAudio.map((t) => t.id).sort().join('|'),
+      });
     }
     for (const [peerId, stream] of current.remoteStreams.entries()) {
-      if (stream.getAudioTracks().some((t) => t.readyState === 'live')) {
-        activeStreams.set(`remote-${peerId}`, stream);
+      const participant = current.participants.find((p) => p.id === peerId);
+      if (participant && !participant.micOn) continue;
+      const tracks = stream.getAudioTracks().filter((t) => t.readyState === 'live' && t.enabled);
+      if (tracks.length > 0) {
+        activeEntries.set(`remote-${peerId}`, {
+          tracks,
+          trackKey: tracks.map((t) => t.id).sort().join('|'),
+        });
       }
     }
     for (const [peerId, stream] of current.remoteScreenStreams.entries()) {
-      if (stream.getAudioTracks().some((t) => t.readyState === 'live')) {
-        activeStreams.set(`remote-screen-${peerId}`, stream);
+      const tracks = stream.getAudioTracks().filter((t) => t.readyState === 'live');
+      if (tracks.length > 0) {
+        activeEntries.set(`remote-screen-${peerId}`, {
+          tracks,
+          trackKey: tracks.map((t) => t.id).sort().join('|'),
+        });
       }
     }
 
-    // Disconnect removed streams
-    for (const [key, node] of connectedAudioSourcesRef.current.entries()) {
-      if (!activeStreams.has(key)) {
+    // Disconnect removed or replaced tracks
+    for (const [key, entry] of connectedAudioSourcesRef.current.entries()) {
+      const next = activeEntries.get(key);
+      if (!next || next.trackKey !== entry.trackKey) {
         try {
-          node.disconnect();
+          entry.node.disconnect();
         } catch {
           // ignore
         }
@@ -448,14 +474,14 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
       }
     }
 
-    // Connect newly active streams
-    for (const [key, stream] of activeStreams.entries()) {
+    // Connect newly active or replaced tracks
+    for (const [key, entry] of activeEntries.entries()) {
       if (!connectedAudioSourcesRef.current.has(key)) {
         try {
-          const audioOnlyStream = new MediaStream(stream.getAudioTracks());
+          const audioOnlyStream = new MediaStream(entry.tracks);
           const src = audioCtx.createMediaStreamSource(audioOnlyStream);
           src.connect(dest);
-          connectedAudioSourcesRef.current.set(key, src);
+          connectedAudioSourcesRef.current.set(key, { node: src, trackKey: entry.trackKey });
         } catch {
           // ignore
         }
@@ -1002,8 +1028,8 @@ export function useMeetingRecorder(inputs: RecordingInputs) {
           setAutoStoppedNotice(
             tr(
               inputsRef.current.lang ?? 'id',
-              'Rekaman dihentikan otomatis setelah batas maksimal 30 menit dan disimpan selama 24 jam.',
-              'Recording stopped automatically at the 30-minute limit and is saved for 24 hours.',
+              'Rekaman dihentikan otomatis setelah batas maksimal 60 menit dan disimpan selama 24 jam.',
+              'Recording stopped automatically at the 60-minute limit and is saved for 24 hours.',
             ),
           );
         }

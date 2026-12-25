@@ -1,5 +1,5 @@
 export const RECORDING_RETENTION_MS = 24 * 60 * 60 * 1000;
-export const MAX_RECORDING_SECONDS = 30 * 60; // 30 minutes auto-cutoff
+export const MAX_RECORDING_SECONDS = 60 * 60; // 60 minutes auto-cutoff
 
 export interface StoredRecordingRecord {
   id: string;

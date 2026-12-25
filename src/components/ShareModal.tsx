@@ -20,6 +20,7 @@ interface ShareModalProps {
   onUploadSnapshotFile: (file: File) => Promise<void> | void;
   onUploadDocumentFile: (file: File, onProgress?: (status: string) => void) => Promise<void> | void;
   errorMessage: string | null;
+  openDocumentsCount?: number;
   lang?: AppLang;
 }
 
@@ -31,8 +32,10 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   onUploadSnapshotFile,
   onUploadDocumentFile,
   errorMessage,
+  openDocumentsCount = 0,
   lang = 'id',
 }) => {
+  const maxDocsReached = openDocumentsCount >= 3;
   const fileInputId = useId();
   const docInputId = useId();
   const supportsDisplayMedia =
@@ -133,7 +136,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         <input
           id={docInputId}
           type="file"
-          accept=".pdf,.docx,.pptx,.pptm,.ppsx,.potx,.xlsx,.xls,.csv,.ppt,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.presentationml.slideshow,application/vnd.openxmlformats-officedocument.presentationml.template,application/vnd.ms-powerpoint.presentation.macroEnabled.12,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv"
+          accept=".pdf,.docx,.pptx,.pptm,.ppsx,.potx,.xlsx,.xls,.csv,.ppt,.doc,.html,.htm,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.presentationml.slideshow,application/vnd.openxmlformats-officedocument.presentationml.template,application/vnd.ms-powerpoint.presentation.macroEnabled.12,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,text/html"
           onChange={handleDocChange}
           className="sr-only"
         />
@@ -159,8 +162,8 @@ export const ShareModal: React.FC<ShareModalProps> = ({
             <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
               {tr(
                 lang,
-                'Browser HP tidak mendukung rekam layar langsung. Anda dapat membagikan File Project (PDF / Word / Excel / PPT) atau Unggah Gambar / Screenshot, lalu langsung coret-coret di atasnya bersama peserta lain.',
-                'Mobile browsers do not support live screen sharing. You can share Project Files (PDF / Word / Excel / PPT) or Upload Image / Screenshot and annotate together.',
+                'Browser HP tidak mendukung rekam layar langsung. Anda dapat membagikan File Project (PDF / Word / Excel / PPT / HTML) atau Unggah Gambar / Screenshot, lalu langsung coret-coret di atasnya bersama peserta lain.',
+                'Mobile browsers do not support live screen sharing. You can share Project Files (PDF / Word / Excel / PPT / HTML) or Upload Image / Screenshot and annotate together.',
               )}
             </div>
           )}
@@ -170,8 +173,8 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               <p className="leading-relaxed">
                 {tr(
                   lang,
-                  'Mode pratinjau iframe membatasi Share Layar langsung. Anda tetap bisa langsung membagikan file PDF / Word / Excel / PPT atau membuka tab baru untuk Share Layar penuh.',
-                  'Iframe preview limits live Screen Share. You can still share PDF / Word / Excel / PPT files or open a new tab for full Screen Share.',
+                  'Mode pratinjau iframe membatasi Share Layar langsung. Anda tetap bisa langsung membagikan file PDF / Word / Excel / PPT / HTML atau membuka tab baru untuk Share Layar penuh.',
+                  'Iframe preview limits live Screen Share. You can still share PDF / Word / Excel / PPT / HTML files or open a new tab for full Screen Share.',
                 )}
               </p>
               <a
@@ -222,23 +225,56 @@ export const ShareModal: React.FC<ShareModalProps> = ({
 
           {/* 4-option grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {/* Share Project File: PDF / Word / PowerPoint */}
+            {/* Share Project File: PDF / Word / Excel / PowerPoint / HTML */}
             <label
-              htmlFor={isBusy ? undefined : docInputId}
+              htmlFor={isBusy || maxDocsReached ? undefined : docInputId}
               className={`text-left rounded-xl p-4 border transition-colors flex flex-col gap-3 ${
                 isBusy
                   ? 'bg-slate-100 dark:bg-zinc-800 border-slate-200 dark:border-zinc-700 opacity-60 cursor-wait'
-                  : 'bg-violet-50/70 dark:bg-violet-950/30 border-violet-200 dark:border-violet-800/70 hover:border-[#6D5CE7] cursor-pointer'
+                  : maxDocsReached
+                    ? 'bg-slate-100 dark:bg-zinc-800 border-slate-200 dark:border-zinc-700 opacity-65 cursor-not-allowed'
+                    : 'bg-violet-50/70 dark:bg-violet-950/30 border-violet-200 dark:border-violet-800/70 hover:border-[#6D5CE7] cursor-pointer'
               }`}
             >
               <div className="w-full h-24 rounded-lg bg-white dark:bg-zinc-950 border border-violet-100 dark:border-zinc-800 flex items-center justify-center text-[#6D5CE7] dark:text-[#A78BFA]">
                 <FileText className="w-8 h-8" />
               </div>
               <div>
-                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">{tr(lang, 'Share Materi (PDF / Word / Excel / PPT)', 'Share Document (PDF / Word / Excel / PPT)')}</p>
-                <p className="text-[11px] text-slate-600 dark:text-zinc-400 mt-1 leading-relaxed">
-                  {tr(lang, 'Unggah file .pdf, .docx, .xlsx/.csv, atau .pptx untuk ditampilkan per halaman & dicoret bersama.', 'Upload .pdf, .docx, .xlsx/.csv, or .pptx files to present page-by-page & annotate together.')}
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  {tr(
+                    lang,
+                    'Share Materi (PDF / Word / Excel / PPT / HTML)',
+                    'Share Document (PDF / Word / Excel / PPT / HTML)',
+                  )}
                 </p>
+                <p className="text-[11px] text-slate-600 dark:text-zinc-400 mt-1 leading-relaxed">
+                  {tr(
+                    lang,
+                    'Unggah file .pdf, .docx, .xlsx/.csv, .pptx, atau .html untuk ditampilkan per halaman & dicoret bersama.',
+                    'Upload .pdf, .docx, .xlsx/.csv, .pptx, or .html files to present page-by-page & annotate together.',
+                  )}
+                </p>
+                {openDocumentsCount > 0 && (
+                  <p
+                    className={`text-[11px] mt-1.5 font-medium leading-snug ${
+                      maxDocsReached
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : 'text-[#6D5CE7] dark:text-[#A78BFA]'
+                    }`}
+                  >
+                    {maxDocsReached
+                      ? tr(
+                          lang,
+                          'Maksimal 3 file terbuka. Tutup salah satu file dari menu File terlebih dahulu.',
+                          'Maximum 3 files open. Close one from the File menu first.',
+                        )
+                      : tr(
+                          lang,
+                          `${openDocumentsCount}/3 file terbuka — file baru akan ditambahkan tanpa menutup file yang ada.`,
+                          `${openDocumentsCount}/3 files open — new file will be added without closing existing ones.`,
+                        )}
+                  </p>
+                )}
               </div>
             </label>
 
@@ -362,10 +398,18 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               </button>
             ) : (
               <label
-                htmlFor={isBusy ? undefined : docInputId}
-                className="h-9 px-5 rounded-lg bg-[#6D5CE7] hover:bg-[#5B46E5] text-xs font-semibold text-white inline-flex items-center justify-center transition-colors cursor-pointer whitespace-nowrap"
+                htmlFor={isBusy || maxDocsReached ? undefined : docInputId}
+                className={`h-9 px-5 rounded-lg text-xs font-semibold text-white inline-flex items-center justify-center transition-colors whitespace-nowrap ${
+                  maxDocsReached || isBusy
+                    ? 'bg-[#6D5CE7]/50 cursor-not-allowed'
+                    : 'bg-[#6D5CE7] hover:bg-[#5B46E5] cursor-pointer'
+                }`}
               >
-                {isBusy ? tr(lang, 'Memproses...', 'Processing...') : tr(lang, 'Pilih PDF / Word / Excel / PPT', 'Choose PDF / Word / Excel / PPT')}
+                {isBusy
+                  ? tr(lang, 'Memproses...', 'Processing...')
+                  : maxDocsReached
+                    ? tr(lang, 'Maksimal 3 File Terbuka', 'Max 3 Files Open')
+                    : tr(lang, 'Pilih PDF / Word / Excel / PPT / HTML', 'Choose PDF / Word / Excel / PPT / HTML')}
               </label>
             )}
           </div>

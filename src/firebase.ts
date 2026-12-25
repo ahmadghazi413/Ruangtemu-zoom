@@ -18,6 +18,7 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
+  increment,
   limit,
   orderBy,
   query,
@@ -35,6 +36,7 @@ import {
   uploadBytesResumable,
 } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
+import { clearDriveToken } from './utils/googleDrive';
 import type {
   AnnouncementDisplayMode,
   AnnouncementTargetSite,
@@ -378,6 +380,7 @@ export async function completeGoogleRedirectSignIn(): Promise<User | null> {
 export async function signOutGoogle(): Promise<void> {
   clearGoogleRedirectPending();
   syncedProfileSignatures.clear();
+  clearDriveToken();
   await signOut(auth);
 }
 
@@ -387,7 +390,8 @@ export async function fetchUserMeetings(uid: string): Promise<MeetingRecord[]> {
     const q = query(
       collection(db, path),
       where('ownerId', '==', uid),
-      limit(25),
+      where('status', '==', 'scheduled'),
+      limit(50),
     );
     const snap = await getDocs(q);
     const rows: MeetingRecord[] = snap.docs.map((d) => {
@@ -410,8 +414,8 @@ export async function fetchUserMeetings(uid: string): Promise<MeetingRecord[]> {
       };
     });
     rows.sort((a, b) => {
-      const aTime = a.status === 'scheduled' && a.scheduledAt ? a.scheduledAt : a.updatedAt;
-      const bTime = b.status === 'scheduled' && b.scheduledAt ? b.scheduledAt : b.updatedAt;
+      const aTime = a.scheduledAt || a.updatedAt;
+      const bTime = b.scheduledAt || b.updatedAt;
       return bTime - aTime;
     });
     return rows;
@@ -1142,5 +1146,171 @@ export async function deleteInstallerFromFirebaseStorage(
   const targetRef = storageRef(storage, `installers/${platform}/app.${ext}`);
   await deleteObject(targetRef);
 }
+
+export interface WebVisitsSummary {
+  baselineVisits: number;
+  baselineNote: string;
+  totalLiveVisits: number;
+  totalCombinedVisits: number;
+  todayVisits: number;
+  monthVisits: number;
+  dailyByDate: Record<string, number>;
+  updatedAt: number;
+  source?: 'firestore' | 'server';
+}
+
+function getVisitDateKeysNow(): { dayKey: string; monthKey: string } {
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return { dayKey: `${yyyy}-${mm}-${dd}`, monthKey: `${yyyy}-${mm}` };
+}
+
+function isFirestoreNotFoundError(err: unknown): boolean {
+  const code = (err as { code?: string } | null)?.code;
+  return code === 'not-found';
+}
+
+export async function recordWebVisitInFirestore(): Promise<boolean> {
+  const { dayKey, monthKey } = getVisitDateKeysNow();
+  const metaRef = doc(db, 'analyticsMeta', 'webVisits');
+  const dailyRef = doc(db, 'analyticsDaily', dayKey);
+
+  let ok = false;
+
+  try {
+    await updateDoc(metaRef, {
+      totalLiveVisits: increment(1),
+      updatedAt: serverTimestamp(),
+    });
+    ok = true;
+  } catch (err) {
+    if (isFirestoreNotFoundError(err)) {
+      try {
+        await setDoc(metaRef, {
+          baselineVisits: 0,
+          baselineNote: '',
+          totalLiveVisits: 1,
+          updatedAt: serverTimestamp(),
+        });
+        ok = true;
+      } catch {
+        // ignore if another visitor created it first or rules aren't deployed yet
+      }
+    }
+  }
+
+  try {
+    await updateDoc(dailyRef, {
+      count: increment(1),
+      updatedAt: serverTimestamp(),
+    });
+    ok = true;
+  } catch (err) {
+    if (isFirestoreNotFoundError(err)) {
+      try {
+        await setDoc(dailyRef, {
+          dayKey,
+          monthKey,
+          count: 1,
+          updatedAt: serverTimestamp(),
+        });
+        ok = true;
+      } catch {
+        // ignore if another visitor created it first or rules aren't deployed yet
+      }
+    }
+  }
+
+  return ok;
+}
+
+export async function fetchWebVisitsSummaryFromFirestore(): Promise<WebVisitsSummary> {
+  const { dayKey, monthKey } = getVisitDateKeysNow();
+  const metaPath = 'analyticsMeta/webVisits';
+  const dailyPath = 'analyticsDaily';
+
+  try {
+    await auth.currentUser?.getIdToken();
+    const [metaSnap, dailySnap] = await Promise.all([
+      getDoc(doc(db, 'analyticsMeta', 'webVisits')),
+      getDocs(query(collection(db, dailyPath), orderBy('dayKey', 'desc'), limit(62))),
+    ]);
+
+    const metaData = metaSnap.exists() ? metaSnap.data() : null;
+    const baselineVisits = Math.max(0, Math.floor(Number(metaData?.baselineVisits) || 0));
+    const baselineNote = typeof metaData?.baselineNote === 'string' ? metaData.baselineNote : '';
+    const totalLiveVisits = Math.max(0, Math.floor(Number(metaData?.totalLiveVisits) || 0));
+    const updatedAt = metaData?.updatedAt ? toMillis(metaData.updatedAt) : 0;
+
+    const dailyByDate: Record<string, number> = {};
+    let monthVisits = 0;
+
+    for (const d of dailySnap.docs) {
+      const data = d.data();
+      const dk = typeof data.dayKey === 'string' ? data.dayKey : d.id;
+      const mk = typeof data.monthKey === 'string' ? data.monthKey : dk.slice(0, 7);
+      const count = Math.max(0, Math.floor(Number(data.count) || 0));
+      dailyByDate[dk] = count;
+      if (mk === monthKey) {
+        monthVisits += count;
+      }
+    }
+
+    return {
+      baselineVisits,
+      baselineNote,
+      totalLiveVisits,
+      totalCombinedVisits: baselineVisits + totalLiveVisits,
+      todayVisits: dailyByDate[dayKey] || 0,
+      monthVisits,
+      dailyByDate,
+      updatedAt,
+      source: 'firestore',
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, metaPath);
+  }
+}
+
+export async function saveWebVisitBaselineInFirestore(
+  baselineVisits: number,
+  baselineNote: string,
+): Promise<WebVisitsSummary> {
+  const path = 'analyticsMeta/webVisits';
+  const cleanBaseline = Math.min(100_000_000, Math.max(0, Math.floor(Number(baselineVisits) || 0)));
+  const cleanNote = (baselineNote || 'Baseline AI Studio Analytics').trim().slice(0, 120);
+
+  try {
+    await auth.currentUser?.getIdToken();
+    const metaRef = doc(db, 'analyticsMeta', 'webVisits');
+    const existingSnap = await getDoc(metaRef);
+    const currentLive = existingSnap.exists()
+      ? Math.max(0, Math.floor(Number(existingSnap.data().totalLiveVisits) || 0))
+      : 0;
+
+    if (existingSnap.exists()) {
+      await updateDoc(metaRef, {
+        baselineVisits: cleanBaseline,
+        baselineNote: cleanNote,
+        totalLiveVisits: currentLive,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(metaRef, {
+        baselineVisits: cleanBaseline,
+        baselineNote: cleanNote,
+        totalLiveVisits: currentLive,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    return await fetchWebVisitsSummaryFromFirestore();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
 
 

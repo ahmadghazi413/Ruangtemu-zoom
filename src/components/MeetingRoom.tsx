@@ -37,11 +37,10 @@ import {
   ZoomOut,
   RotateCcw,
   Hand,
-  Columns2,
-  Rows2,
   AlertTriangle,
   PhoneOff,
   LogOut,
+  Plus,
   X,
 } from 'lucide-react';
 import type {
@@ -84,10 +83,24 @@ import {
 
 const OffscreenAudioSink: React.FC<{
   stream: MediaStream | null;
+  muted?: boolean;
   audioOutputId?: string;
   onPlaybackBlocked?: (blocked: boolean) => void;
-}> = ({ stream, audioOutputId = '', onPlaybackBlocked }) => {
+}> = ({ stream, muted = false, audioOutputId = '', onPlaybackBlocked }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.muted = muted;
+    el.volume = muted ? 0 : 1;
+    if (!muted && el.srcObject && el.paused) {
+      el.play()
+        .then(() => onPlaybackBlocked?.(false))
+        .catch(() => onPlaybackBlocked?.(true));
+    }
+  }, [muted, onPlaybackBlocked]);
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
@@ -102,8 +115,8 @@ const OffscreenAudioSink: React.FC<{
 
     const attemptPlay = () => {
       if (!audioRef.current || !el.srcObject) return;
-      if (el.muted) el.muted = false;
-      el.volume = 1;
+      el.muted = mutedRef.current;
+      el.volume = mutedRef.current ? 0 : 1;
       el.play()
         .then(() => {
           onPlaybackBlocked?.(false);
@@ -151,15 +164,29 @@ const OffscreenAudioSink: React.FC<{
       }
     };
     const onPause = () => {
-      if (el.srcObject && document.visibilityState === 'visible') {
+      if (el.srcObject && !mutedRef.current) {
         attemptPlay();
       }
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible' && el.srcObject && el.paused) {
+      if (document.visibilityState === 'visible' && el.srcObject && el.paused && !mutedRef.current) {
         attemptPlay();
       }
     };
+    const watchdogTimer = window.setInterval(() => {
+      if (!audioRef.current || !el.srcObject) return;
+      const shouldMute = mutedRef.current;
+      if (el.muted !== shouldMute) el.muted = shouldMute;
+      const targetVol = shouldMute ? 0 : 1;
+      if (el.volume !== targetVol) el.volume = targetVol;
+      if (
+        !shouldMute &&
+        el.paused &&
+        stream.getAudioTracks().some((t) => t.readyState === 'live' && t.enabled)
+      ) {
+        attemptPlay();
+      }
+    }, 3000);
 
     stream.addEventListener('addtrack', onAddTrack);
     el.addEventListener('pause', onPause);
@@ -167,6 +194,7 @@ const OffscreenAudioSink: React.FC<{
     attemptPlay();
 
     return () => {
+      window.clearInterval(watchdogTimer);
       cleanupUnlock?.();
       stream.removeEventListener('addtrack', onAddTrack);
       el.removeEventListener('pause', onPause);
@@ -181,9 +209,14 @@ const OffscreenAudioSink: React.FC<{
   useEffect(() => {
     const el = audioRef.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
     if (!el || typeof el.setSinkId !== 'function') return;
-    el.setSinkId(audioOutputId || '').catch(() => undefined);
+    const targetId = audioOutputId || '';
+    el.setSinkId(targetId).catch(() => {
+      if (targetId) {
+        el.setSinkId?.('').catch(() => undefined);
+      }
+    });
   }, [audioOutputId, stream]);
-  return <audio ref={audioRef} data-remote-audio="true" autoPlay playsInline />;
+  return <audio ref={audioRef} data-remote-audio="true" autoPlay playsInline muted={muted} />;
 };
 
 function createSpeakerTestWavBlob(): Blob {
@@ -248,6 +281,7 @@ interface MeetingRoomProps {
   onVisiblePeersChange?: (peerIds: string[]) => void;
   sharedSnapshot: SharedSnapshot | null;
   sharedDocument: SharedDocumentMeta | null;
+  sharedDocuments?: SharedDocumentMeta[];
   presentationLayout: PresentationLayoutMode;
   presentationViewport: PresentationViewport;
   onChangePresentationLayout: (layout: PresentationLayoutMode) => void;
@@ -279,7 +313,8 @@ interface MeetingRoomProps {
   onUploadDocumentFile: (file: File, onProgress?: (status: string) => void) => Promise<void> | void;
   onClearSnapshot: () => void;
   onChangeDocumentPage: (docId: string, pageIndex: number) => void;
-  onClearDocument: () => void;
+  onSwitchDocument?: (docId: string) => void;
+  onClearDocument: (docId?: string) => void;
   onAddAnnotationStroke: (stroke: AnnotationStroke) => void;
   onRemoveAnnotationStroke: (strokeId: string) => void;
   onClearAnnotations: (scopeKey?: string | null) => void;
@@ -297,6 +332,10 @@ interface MeetingRoomProps {
   onLeaveRoom: () => void;
   isHostOrCreator?: boolean;
   onEndMeetingAll?: () => void;
+  onRenameSelf?: (nextName: string) => void;
+  onHostControlParticipant?: (targetPeerId: string, action: 'mute-mic' | 'disable-cam') => void;
+  hostModerationNotice?: string | null;
+  onClearHostModerationNotice?: () => void;
   bgMode: VirtualBgMode;
   blurAmount: number;
   bgImageUrl: string | null;
@@ -354,6 +393,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   onVisiblePeersChange,
   sharedSnapshot,
   sharedDocument,
+  sharedDocuments = [],
   presentationLayout,
   presentationViewport,
   onChangePresentationLayout,
@@ -381,6 +421,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   onUploadDocumentFile,
   onClearSnapshot,
   onChangeDocumentPage,
+  onSwitchDocument,
   onClearDocument,
   onAddAnnotationStroke,
   onRemoveAnnotationStroke,
@@ -399,6 +440,10 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   onLeaveRoom,
   isHostOrCreator = false,
   onEndMeetingAll,
+  onRenameSelf,
+  onHostControlParticipant,
+  hostModerationNotice = null,
+  onClearHostModerationNotice,
   bgMode,
   blurAmount,
   bgImageUrl,
@@ -454,6 +499,10 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
   const ultraLowRam = React.useMemo(() => isUltraLowRamDevice(), []);
   const audioCaretBtnRef = useRef<HTMLButtonElement | null>(null);
   const audioMenuRef = useRef<HTMLDivElement | null>(null);
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [fileMenuPos, setFileMenuPos] = useState<{ top: number; left: number }>({ top: 56, left: 16 });
+  const fileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const fileMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Collaborative annotation & presentation zoom/pan state
   const [annotateOpen, setAnnotateOpen] = useState(false);
@@ -881,6 +930,50 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
     };
   }, [audioMenuOpen]);
 
+  useEffect(() => {
+    if (!sharedDocument) {
+      setFileMenuOpen(false);
+    }
+  }, [sharedDocument]);
+
+  useEffect(() => {
+    if (!fileMenuOpen) return;
+    const updatePos = () => {
+      const btn = fileMenuBtnRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const menuWidth = 272;
+      const maxLeft = Math.max(8, window.innerWidth - menuWidth - 8);
+      setFileMenuPos({
+        top: Math.min(window.innerHeight - 160, rect.bottom + 6),
+        left: Math.max(8, Math.min(maxLeft, rect.left)),
+      });
+    };
+    updatePos();
+
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        fileMenuRef.current?.contains(target) ||
+        fileMenuBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setFileMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFileMenuOpen(false);
+    };
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [fileMenuOpen]);
+
   const handleToggleAudioMenu = () => {
     setAudioMenuOpen((prev) => {
       const next = !prev;
@@ -1023,7 +1116,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
       await onUploadDocumentFile(file, onProgress);
       setShareModalOpen(false);
     } catch (err) {
-      setShareError(err instanceof Error ? err.message : tr(lang, 'Gagal memproses file dokumen (PDF/Word/Excel/PPT).', 'Failed to process document file (PDF/Word/Excel/PPT).'));
+      setShareError(err instanceof Error ? err.message : tr(lang, 'Gagal memproses file dokumen (PDF/Word/Excel/PPT/HTML).', 'Failed to process document file (PDF/Word/Excel/PPT/HTML).'));
     }
   };
 
@@ -1228,7 +1321,9 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               ? 'grid-cols-2 landscape:grid-cols-4 md:grid-cols-3 lg:grid-cols-4'
               : 'grid-cols-2 landscape:grid-cols-5 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5';
 
-  const hasBottomNotices = Boolean(signalUnstable || recorderError || autoStoppedNotice);
+  const hasBottomNotices = Boolean(
+    signalUnstable || recorderError || autoStoppedNotice || hostModerationNotice,
+  );
 
   return (
     <div ref={rootRef} className="flex-1 min-h-0 w-full bg-[#F8FAFC] dark:bg-[#09090B] text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden select-none">
@@ -1487,47 +1582,89 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {/* Document page navigation: strictly presenter-only controls */}
+                    {/* Document page navigation & File switcher (up to 3 open files) */}
                     {sharedDocument && !activeScreenStream && !relayedScreen && (
-                      isDocPresenter ? (
-                        <div className="inline-flex items-center rounded-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700">
-                          <button
-                            type="button"
-                            disabled={sharedDocument.currentPage <= 0}
-                            onClick={() =>
-                              onChangeDocumentPage(sharedDocument.id, Math.max(0, sharedDocument.currentPage - 1))
-                            }
-                            title={tr(lang, 'Halaman sebelumnya', 'Previous page')}
-                            className="h-6 w-6 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
+                      <>
+                        {isDocPresenter ? (
+                          <div className="inline-flex items-center rounded-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700">
+                            <button
+                              type="button"
+                              disabled={sharedDocument.currentPage <= 0}
+                              onClick={() =>
+                                onChangeDocumentPage(sharedDocument.id, Math.max(0, sharedDocument.currentPage - 1))
+                              }
+                              title={tr(lang, 'Halaman sebelumnya', 'Previous page')}
+                              className="h-6 w-6 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                            </button>
+                            <span className="px-1.5 text-[11px] font-medium text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
+                              {sharedDocument.currentPage + 1} / {sharedDocument.totalPages}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={sharedDocument.currentPage >= sharedDocument.totalPages - 1}
+                              onClick={() =>
+                                onChangeDocumentPage(
+                                  sharedDocument.id,
+                                  Math.min(sharedDocument.totalPages - 1, sharedDocument.currentPage + 1),
+                                )
+                              }
+                              title={tr(lang, 'Halaman berikutnya', 'Next page')}
+                              className="h-6 w-6 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
+                            >
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <span
+                            title={tr(lang, 'Hanya penyaji yang dapat memindahkan halaman', 'Only the presenter can change pages')}
+                            className="h-6 px-2 inline-flex items-center rounded-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-600 dark:text-zinc-300 tabular-nums whitespace-nowrap"
                           >
-                            <ChevronLeft className="w-3.5 h-3.5" />
-                          </button>
-                          <span className="px-1.5 text-[11px] font-medium text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
-                            {sharedDocument.currentPage + 1} / {sharedDocument.totalPages}
+                            {tr(lang, 'Hal.', 'Pg.')} {sharedDocument.currentPage + 1} / {sharedDocument.totalPages}
                           </span>
-                          <button
-                            type="button"
-                            disabled={sharedDocument.currentPage >= sharedDocument.totalPages - 1}
-                            onClick={() =>
-                              onChangeDocumentPage(
-                                sharedDocument.id,
-                                Math.min(sharedDocument.totalPages - 1, sharedDocument.currentPage + 1),
-                              )
+                        )}
+
+                        <button
+                          ref={fileMenuBtnRef}
+                          type="button"
+                          onClick={() => {
+                            if (fileMenuOpen) {
+                              setFileMenuOpen(false);
+                              return;
                             }
-                            title={tr(lang, 'Halaman berikutnya', 'Next page')}
-                            className="h-6 w-6 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-35 cursor-pointer"
-                          >
-                            <ChevronRight className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ) : (
-                        <span
-                          title={tr(lang, 'Hanya penyaji yang dapat memindahkan halaman', 'Only the presenter can change pages')}
-                          className="h-6 px-2 inline-flex items-center rounded-md bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-600 dark:text-zinc-300 tabular-nums whitespace-nowrap"
+                            const rect = fileMenuBtnRef.current?.getBoundingClientRect();
+                            if (rect) {
+                              const menuWidth = 272;
+                              const maxLeft = Math.max(8, window.innerWidth - menuWidth - 8);
+                              setFileMenuPos({
+                                top: Math.min(window.innerHeight - 160, rect.bottom + 6),
+                                left: Math.max(8, Math.min(maxLeft, rect.left)),
+                              });
+                            }
+                            setFileMenuOpen(true);
+                          }}
+                          title={tr(lang, 'Daftar file yang dibuka (maks. 3)', 'Open files list (max 3)')}
+                          aria-expanded={fileMenuOpen}
+                          aria-haspopup="menu"
+                          className={`h-6 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+                            fileMenuOpen
+                              ? 'bg-[#6D5CE7] border-[#6D5CE7] text-white'
+                              : 'bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-slate-200'
+                          }`}
                         >
-                          {tr(lang, 'Hal.', 'Pg.')} {sharedDocument.currentPage + 1} / {sharedDocument.totalPages}
-                        </span>
-                      )
+                          <FileText className="w-3 h-3 shrink-0" />
+                          <span>File</span>
+                          <span
+                            className={`text-[10px] tabular-nums ${
+                              fileMenuOpen ? 'text-white/85' : 'text-slate-400 dark:text-zinc-400'
+                            }`}
+                          >
+                            ({Math.max(1, sharedDocuments.length || 1)}/3)
+                          </span>
+                          <ChevronDown className={`w-3 h-3 transition-transform ${fileMenuOpen ? 'rotate-180' : ''}`} />
+                        </button>
+                      </>
                     )}
 
                     {/* Zoom & Pan controls: presenter syncs to room, non-presenter affects own screen only */}
@@ -1592,7 +1729,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                       )}
                     </div>
 
-                    {/* Layout switcher: Kiri-Kanan <-> Atas-Bawah (presenter syncs to room, non-presenter local only) */}
+                    {/* Position switcher: shows current participant strip placement with split-box icon */}
                     <button
                       type="button"
                       onClick={() => {
@@ -1605,23 +1742,27 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                         }
                       }}
                       title={
-                        effectiveLayout === 'side-by-side'
-                          ? tr(lang, 'Ubah ke posisi Atas-Bawah', 'Switch to Top-Bottom')
-                          : tr(lang, 'Ubah ke posisi Kiri-Kanan', 'Switch to Side-by-Side')
+                        effectiveLayout === 'top-bottom'
+                          ? tr(lang, 'Posisi peserta di atas — klik untuk pindah ke samping kanan', 'Participants on top — click to move to right side')
+                          : tr(lang, 'Posisi peserta di kanan — klik untuk pindah ke atas', 'Participants on right — click to move to top')
                       }
-                      className="h-6 px-2 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+                      aria-label={tr(lang, 'Ubah posisi peserta', 'Change participant position')}
+                      className="h-6 px-2 rounded-md bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
                     >
-                      {effectiveLayout === 'side-by-side' ? (
-                        <>
-                          <Rows2 className="w-3 h-3" />
-                          <span className="hidden sm:inline">{tr(lang, 'Atas-Bawah', 'Top-Bottom')}</span>
-                        </>
+                      {effectiveLayout === 'top-bottom' ? (
+                        <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+                          <path d="M2.25 3.75C2.25 3.06 2.81 2.5 3.5 2.5H12.5C13.19 2.5 13.75 3.06 13.75 3.75V7.6H2.25V3.75Z" fill="currentColor" />
+                          <line x1="1.75" y1="7.6" x2="14.25" y2="7.6" stroke="currentColor" strokeWidth="1.2" />
+                        </svg>
                       ) : (
-                        <>
-                          <Columns2 className="w-3 h-3" />
-                          <span className="hidden sm:inline">{tr(lang, 'Kiri-Kanan', 'Side-by-Side')}</span>
-                        </>
+                        <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+                          <path d="M8.4 2.5H12.5C13.19 2.5 13.75 3.06 13.75 3.75V12.25C13.75 12.94 13.19 13.5 12.5 13.5H8.4V2.5Z" fill="currentColor" />
+                          <line x1="8.4" y1="2.25" x2="8.4" y2="13.75" stroke="currentColor" strokeWidth="1.2" />
+                        </svg>
                       )}
+                      <span className="hidden sm:inline">{tr(lang, 'Posisi', 'Position')}</span>
                     </button>
 
                     {/* Coret-coret / Annotate toggle */}
@@ -1656,20 +1797,22 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                           <Download className="w-3 h-3" />
                           <span className="hidden sm:inline">{tr(lang, 'Simpan', 'Save')}</span>
                         </a>
-                        <button
-                          type="button"
-                          onClick={onClearSnapshot}
-                          className="h-6 px-2.5 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-[11px] font-medium text-white transition-colors whitespace-nowrap cursor-pointer"
-                        >
-                          Stop Share
-                        </button>
+                        {(isPresenter || isHostOrCreator) && (
+                          <button
+                            type="button"
+                            onClick={onClearSnapshot}
+                            className="h-6 px-2.5 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-[11px] font-medium text-white transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            Stop Share
+                          </button>
+                        )}
                       </>
                     )}
 
-                    {sharedDocument && !activeScreenStream && !relayedScreen && (
+                    {sharedDocument && !activeScreenStream && !relayedScreen && (isPresenter || isHostOrCreator) && (
                       <button
                         type="button"
-                        onClick={onClearDocument}
+                        onClick={() => onClearDocument()}
                         className="h-6 px-2.5 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-[11px] font-medium text-white transition-colors whitespace-nowrap cursor-pointer"
                       >
                         Stop Share
@@ -2103,6 +2246,21 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                 </div>
               )}
 
+              {hostModerationNotice && (
+                <div className="mx-auto px-3.5 py-1.5 rounded-lg bg-violet-50 dark:bg-violet-950/70 border border-violet-300 dark:border-violet-800 text-xs text-violet-900 dark:text-violet-200 flex items-center gap-2 max-w-xl shrink-0 shadow-xs">
+                  <span className="truncate">{hostModerationNotice}</span>
+                  {onClearHostModerationNotice && (
+                    <button
+                      type="button"
+                      onClick={onClearHostModerationNotice}
+                      className="text-[11px] font-semibold text-[#6D5CE7] dark:text-[#A598FF] hover:underline shrink-0 cursor-pointer"
+                    >
+                      {tr(lang, 'Tutup', 'Close')}
+                    </button>
+                  )}
+                </div>
+              )}
+
               {recorderError && (
                 <div className="mx-auto px-3.5 py-1.5 rounded-lg bg-red-50 dark:bg-red-950/70 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300 shrink-0">
                   {recorderError}
@@ -2117,6 +2275,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
               <OffscreenAudioSink
                 key={tile.participant.id}
                 stream={tile.stream}
+                muted={!tile.participant.micOn}
                 audioOutputId={selectedSpeakerId}
                 onPlaybackBlocked={setSinkAudioBlocked}
               />
@@ -2194,7 +2353,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
                     isLocalScreenSharing || relayedScreen?.senderId === localPeerId
                       ? onStopFullScreenShare
                       : sharedDocument
-                        ? onClearDocument
+                        ? () => onClearDocument()
                         : onClearSnapshot
                   }
                   className="h-7 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
@@ -2524,6 +2683,9 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
           onAddNote={onAddNote}
           onDeleteNote={onDeleteNote}
           onSignIn={onSignIn}
+          isHostOrCreator={isHostOrCreator}
+          onRenameSelf={onRenameSelf}
+          onHostControlParticipant={onHostControlParticipant}
           lang={lang}
         />
       </div>
@@ -2637,6 +2799,122 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
         );
       })()}
 
+      {fileMenuOpen && sharedDocument && !activeScreenStream && !relayedScreen && (() => {
+        const openDocs = sharedDocuments.length > 0 ? sharedDocuments : [sharedDocument];
+        const canAddMoreDocs = openDocs.length < 3;
+        return (
+          <div
+            ref={fileMenuRef}
+            role="menu"
+            style={{ top: fileMenuPos.top, left: fileMenuPos.left }}
+            className="fixed z-50 w-[272px] rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 shadow-xl py-1.5 overflow-hidden"
+          >
+            <div className="px-3 py-1.5 border-b border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-100">
+                {tr(lang, 'File Terbuka', 'Open Files')}
+              </span>
+              <span className="text-[10px] font-medium text-slate-500 dark:text-zinc-400 tabular-nums">
+                {openDocs.length} / 3
+              </span>
+            </div>
+
+            <div className="py-1 max-h-60 overflow-y-auto">
+              {openDocs.map((doc) => {
+                const isActiveDoc = doc.id === sharedDocument.id;
+                const canControlDoc = doc.senderId === localPeerId || isHostOrCreator || isDocPresenter;
+                const canCloseDoc = doc.senderId === localPeerId || isHostOrCreator;
+                return (
+                  <div
+                    key={doc.id}
+                    className={`group flex items-center gap-1.5 px-2 py-1 mx-1 rounded-lg transition-colors ${
+                      isActiveDoc
+                        ? 'bg-violet-50 dark:bg-violet-950/50'
+                        : canControlDoc
+                          ? 'hover:bg-slate-100 dark:hover:bg-zinc-800'
+                          : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      disabled={!canControlDoc}
+                      onClick={() => {
+                        if (!isActiveDoc && canControlDoc && onSwitchDocument) {
+                          onSwitchDocument(doc.id);
+                        }
+                        setFileMenuOpen(false);
+                      }}
+                      className={`flex-1 min-w-0 text-left flex items-center gap-2 py-0.5 ${
+                        canControlDoc ? 'cursor-pointer' : 'cursor-default opacity-80'
+                      }`}
+                    >
+                      <span
+                        className={`w-4 h-4 shrink-0 flex items-center justify-center ${
+                          isActiveDoc ? 'text-[#6D5CE7] dark:text-[#A78BFA]' : 'text-slate-400 dark:text-zinc-500'
+                        }`}
+                      >
+                        {isActiveDoc ? <Check className="w-3.5 h-3.5" /> : <FileText className="w-3.5 h-3.5" />}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`text-xs truncate ${
+                            isActiveDoc
+                              ? 'font-semibold text-[#6D5CE7] dark:text-[#C4B5FD]'
+                              : 'font-medium text-slate-800 dark:text-slate-200'
+                          }`}
+                        >
+                          {doc.title}
+                        </p>
+                        <p className="text-[10px] text-slate-500 dark:text-zinc-400 flex items-center gap-1.5 tabular-nums">
+                          <span className="uppercase font-semibold">{doc.fileType}</span>
+                          <span>·</span>
+                          <span>
+                            {tr(lang, 'Hal.', 'Pg.')} {doc.currentPage + 1}/{doc.totalPages}
+                          </span>
+                        </p>
+                      </div>
+                    </button>
+                    {canCloseDoc && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onClearDocument(doc.id);
+                          if (openDocs.length <= 1) {
+                            setFileMenuOpen(false);
+                          }
+                        }}
+                        title={tr(lang, 'Tutup file ini', 'Close this file')}
+                        aria-label={tr(lang, 'Tutup file ini', 'Close this file')}
+                        className="w-6 h-6 shrink-0 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {canAddMoreDocs && (
+              <div className="px-2 pt-1 mt-0.5 border-t border-slate-100 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    setShareError(null);
+                    setShareModalOpen(true);
+                  }}
+                  className="w-full h-8 px-2.5 rounded-lg bg-violet-50 hover:bg-violet-100 dark:bg-violet-950/40 dark:hover:bg-violet-900/50 text-[#6D5CE7] dark:text-[#C4B5FD] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{tr(lang, `Tambah File (${openDocs.length}/3)`, `Add File (${openDocs.length}/3)`)}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       <ShareModal
         open={shareModalOpen}
         onClose={() => setShareModalOpen(false)}
@@ -2645,6 +2923,7 @@ export const MeetingRoom: React.FC<MeetingRoomProps> = ({
         onUploadSnapshotFile={handleUploadSnapshot}
         onUploadDocumentFile={handleUploadDocument}
         errorMessage={shareError}
+        openDocumentsCount={sharedDocuments.length || (sharedDocument ? 1 : 0)}
         lang={lang}
       />
 

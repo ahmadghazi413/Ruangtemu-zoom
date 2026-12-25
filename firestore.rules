@@ -219,6 +219,36 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidWebVisitsMeta(data) {
+      return data.keys().hasAll(['baselineVisits', 'baselineNote', 'totalLiveVisits', 'updatedAt'])
+        && data.keys().hasOnly(['baselineVisits', 'baselineNote', 'totalLiveVisits', 'updatedAt'])
+        && data.baselineVisits is int
+        && data.baselineVisits >= 0
+        && data.baselineVisits <= 100000000
+        && data.baselineNote is string
+        && data.baselineNote.size() <= 120
+        && data.totalLiveVisits is int
+        && data.totalLiveVisits >= 0
+        && data.totalLiveVisits <= 1000000000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDailyWebVisit(data, expectedDayKey) {
+      return data.keys().hasAll(['dayKey', 'monthKey', 'count', 'updatedAt'])
+        && data.keys().hasOnly(['dayKey', 'monthKey', 'count', 'updatedAt'])
+        && data.dayKey is string
+        && data.dayKey.size() == 10
+        && data.dayKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.dayKey == expectedDayKey
+        && data.monthKey is string
+        && data.monthKey.size() == 7
+        && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$')
+        && data.count is int
+        && data.count >= 1
+        && data.count <= 100000000
+        && data.updatedAt is timestamp;
+    }
+
     // Users collection: owner access + Admin read/list for analytics
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -367,6 +397,51 @@ service cloud.firestore {
       allow get: if isValidId(settingId) && settingId == 'default' && isAdmin();
       allow list: if false;
       allow create, update: if isValidId(settingId) && settingId == 'default' && isAdmin();
+      allow delete: if false;
+    }
+
+    // Permanent Web Visits aggregate: Admin reads & configures baseline; visitors may only increment totalLiveVisits by +1
+    match /analyticsMeta/{docId} {
+      allow get: if isValidId(docId) && docId == 'webVisits' && isAdmin();
+      allow list: if false;
+      allow create: if isValidId(docId)
+        && docId == 'webVisits'
+        && isValidWebVisitsMeta(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (incoming().baselineVisits == 0 && incoming().baselineNote == '' && incoming().totalLiveVisits == 1)
+        );
+      allow update: if isValidId(docId)
+        && docId == 'webVisits'
+        && isValidWebVisitsMeta(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['baselineVisits', 'baselineNote', 'totalLiveVisits', 'updatedAt']))
+          || (incoming().diff(existing()).affectedKeys().hasOnly(['totalLiveVisits', 'updatedAt'])
+            && incoming().baselineVisits == existing().baselineVisits
+            && incoming().baselineNote == existing().baselineNote
+            && incoming().totalLiveVisits == existing().totalLiveVisits + 1)
+        );
+      allow delete: if false;
+    }
+
+    // Permanent Daily Web Visits counters: Admin reads/lists for charts; visitors may only initialize at 1 or increment by +1
+    match /analyticsDaily/{dayKey} {
+      allow get: if isValidId(dayKey) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(dayKey)
+        && isValidDailyWebVisit(incoming(), dayKey)
+        && incoming().updatedAt == request.time
+        && incoming().count == 1;
+      allow update: if isValidId(dayKey)
+        && isValidDailyWebVisit(incoming(), dayKey)
+        && incoming().updatedAt == request.time
+        && incoming().dayKey == existing().dayKey
+        && incoming().monthKey == existing().monthKey
+        && incoming().count == existing().count + 1
+        && incoming().diff(existing()).affectedKeys().hasOnly(['count', 'updatedAt']);
       allow delete: if false;
     }
   }

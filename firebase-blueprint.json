@@ -362,6 +362,64 @@
         }
       },
       "required": ["enabled", "windowsUrl", "windowsVersion", "windowsFileSize", "androidUrl", "androidVersion", "androidFileSize", "updatedAt"]
+    },
+    "WebVisitsMeta": {
+      "title": "WebVisitsMeta",
+      "description": "Statistik permanen kunjungan web ZiiYou (baseline manual Admin + total kunjungan live).",
+      "type": "object",
+      "properties": {
+        "baselineVisits": {
+          "type": "integer",
+          "description": "Angka baseline kunjungan manual yang diatur oleh Admin (misal dari AI Studio Analytics)."
+        },
+        "baselineNote": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Catatan singkat sumber baseline kunjungan."
+        },
+        "totalLiveVisits": {
+          "type": "integer",
+          "description": "Jumlah kunjungan sesi baru yang tercatat otomatis di Firestore."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan statistik kunjungan (server timestamp)."
+        }
+      },
+      "required": ["baselineVisits", "baselineNote", "totalLiveVisits", "updatedAt"]
+    },
+    "DailyWebVisit": {
+      "title": "DailyWebVisit",
+      "description": "Penghitung kunjungan web harian permanen di Firestore untuk grafik 14 hari dan total bulanan.",
+      "type": "object",
+      "properties": {
+        "dayKey": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Tanggal format YYYY-MM-DD."
+        },
+        "monthKey": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^[0-9]{4}-[0-9]{2}$",
+          "description": "Bulan format YYYY-MM."
+        },
+        "count": {
+          "type": "integer",
+          "description": "Jumlah kunjungan sesi baru pada tanggal tersebut."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan terakhir (server timestamp)."
+        }
+      },
+      "required": ["dayKey", "monthKey", "count", "updatedAt"]
     }
   },
   "firestore": {
@@ -388,6 +446,14 @@
     "/sfuSettings/{settingId}": {
       "schema": { "$ref": "#/entities/SfuServerConfig" },
       "description": "Pengaturan rahasia LiveKit SFU yang hanya dapat dibaca dan diubah oleh Admin."
+    },
+    "/analyticsMeta/{docId}": {
+      "schema": { "$ref": "#/entities/WebVisitsMeta" },
+      "description": "Dokumen agregat kunjungan web permanen (baseline Admin + total live increment)."
+    },
+    "/analyticsDaily/{dayKey}": {
+      "schema": { "$ref": "#/entities/DailyWebVisit" },
+      "description": "Dokumen penghitung kunjungan web harian permanen (increment +1 per sesi baru)."
     }
   }
 }

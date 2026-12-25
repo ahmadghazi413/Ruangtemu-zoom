@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Users,
@@ -19,6 +19,8 @@ import {
   Clock,
   CheckCircle2,
   RefreshCw,
+  MoreVertical,
+  Pencil,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -61,6 +63,9 @@ interface SidePanelProps {
   onAddNote: (content: string) => Promise<void>;
   onDeleteNote: (noteId: string) => Promise<void>;
   onSignIn: () => void;
+  isHostOrCreator?: boolean;
+  onRenameSelf?: (nextName: string) => void;
+  onHostControlParticipant?: (targetPeerId: string, action: 'mute-mic' | 'disable-cam') => void;
   lang?: AppLang;
 }
 
@@ -86,6 +91,9 @@ export const SidePanel: React.FC<SidePanelProps> = ({
   onAddNote,
   onDeleteNote,
   onSignIn,
+  isHostOrCreator = false,
+  onRenameSelf,
+  onHostControlParticipant,
   lang = 'id',
 }) => {
   const [draft, setDraft] = useState('');
@@ -96,8 +104,59 @@ export const SidePanel: React.FC<SidePanelProps> = ({
   const [logoCheckedById, setLogoCheckedById] = useState<Record<string, boolean>>({});
   const [downloadedByKey, setDownloadedByKey] = useState<Record<string, boolean>>({});
   const [downloadCountByKey, setDownloadCountByKey] = useState<Record<string, number>>({});
+  const [selfMenuOpen, setSelfMenuOpen] = useState(false);
+  const [isRenamingSelf, setIsRenamingSelf] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const selfMenuRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!selfMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (selfMenuRef.current && !selfMenuRef.current.contains(e.target as Node)) {
+        setSelfMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelfMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [selfMenuOpen]);
+
+  useEffect(() => {
+    if (isRenamingSelf) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [isRenamingSelf]);
+
+  useEffect(() => {
+    if (activeTab !== 'participants') {
+      setSelfMenuOpen(false);
+      setIsRenamingSelf(false);
+    }
+  }, [activeTab]);
 
   if (activeTab === 'none') return null;
+
+  const startRenameSelf = (currentName: string) => {
+    setSelfMenuOpen(false);
+    setRenameDraft(currentName);
+    setIsRenamingSelf(true);
+  };
+
+  const commitRenameSelf = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const trimmed = renameDraft.trim().slice(0, 40);
+    if (!trimmed) return;
+    onRenameSelf?.(trimmed);
+    setIsRenamingSelf(false);
+  };
 
   const handleCopyLink = async () => {
     const url = buildInviteUrl({ roomCode, title: meetingTitle, scheduledAt, scheduledEndAt });
@@ -251,54 +310,153 @@ export const SidePanel: React.FC<SidePanelProps> = ({
                 .sort((a, b) => Number(Boolean(b.handRaised)) - Number(Boolean(a.handRaised)))
                 .map((p) => {
                   const isSelf = p.id === localPeerId;
+                  const canHostMuteMic = isHostOrCreator && !isSelf && Boolean(onHostControlParticipant) && p.micOn;
+                  const canHostDisableCam = isHostOrCreator && !isSelf && Boolean(onHostControlParticipant) && p.camOn;
                   return (
                     <div
                       key={p.id}
-                      className={`py-2.5 flex items-center justify-between gap-3 ${
+                      className={`py-2.5 flex items-center justify-between gap-2.5 ${
                         p.handRaised ? 'bg-amber-50/50 dark:bg-amber-950/30 -mx-2 px-2 rounded-lg' : ''
                       }`}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
                         <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-100 to-teal-50 dark:from-violet-950/70 dark:to-teal-950/60 border border-violet-200 dark:border-violet-800/70 flex items-center justify-center text-xs font-semibold text-[#6D5CE7] dark:text-[#A598FF] shrink-0">
                           {getInitials(p.name)}
                         </div>
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
-                            {p.name}
-                            {isSelf ? tr(lang, ' (Anda)', ' (You)') : ''}
-                          </p>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {p.handRaised && (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                                <Hand className="w-3 h-3 shrink-0" />
-                                <span>{tr(lang, 'Angkat tangan', 'Hand raised')}</span>
-                              </span>
-                            )}
-                            {p.screenSharing && (
-                              <p className="text-[11px] font-medium text-[#0D9488] dark:text-teal-400">{tr(lang, 'Berbagi layar', 'Sharing screen')}</p>
-                            )}
+                        {isSelf && isRenamingSelf ? (
+                          <form onSubmit={commitRenameSelf} className="flex items-center gap-1 min-w-0 flex-1">
+                            <input
+                              ref={renameInputRef}
+                              type="text"
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setIsRenamingSelf(false);
+                                }
+                              }}
+                              maxLength={40}
+                              placeholder={tr(lang, 'Nama baru', 'New name')}
+                              className="h-7 min-w-0 flex-1 rounded-md border border-[#6D5CE7] bg-white dark:bg-zinc-950 px-2 text-xs text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-[#6D5CE7]/25"
+                            />
+                            <button
+                              type="submit"
+                              disabled={!renameDraft.trim()}
+                              title={tr(lang, 'Simpan nama', 'Save name')}
+                              className="w-7 h-7 rounded-md bg-[#6D5CE7] hover:bg-[#5B46E5] disabled:opacity-40 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setIsRenamingSelf(false)}
+                              title={tr(lang, 'Batal', 'Cancel')}
+                              className="w-7 h-7 rounded-md bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300 flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </form>
+                        ) : (
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                              {p.name}
+                              {isSelf ? tr(lang, ' (Anda)', ' (You)') : ''}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {p.handRaised && (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                  <Hand className="w-3 h-3 shrink-0" />
+                                  <span>{tr(lang, 'Angkat tangan', 'Hand raised')}</span>
+                                </span>
+                              )}
+                              {p.screenSharing && (
+                                <p className="text-[11px] font-medium text-[#0D9488] dark:text-teal-400">{tr(lang, 'Berbagi layar', 'Sharing screen')}</p>
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        )}
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <span
-                          className={`w-7 h-7 rounded flex items-center justify-center ${
-                            p.micOn ? 'text-slate-600 dark:text-zinc-300' : 'text-[#EF4444]'
-                          }`}
-                          title={p.micOn ? tr(lang, 'Mikrofon aktif', 'Mic on') : tr(lang, 'Mikrofon mati', 'Mic off')}
-                        >
-                          {p.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                        </span>
-                        <span
-                          className={`w-7 h-7 rounded flex items-center justify-center ${
-                            p.camOn ? 'text-slate-600 dark:text-zinc-300' : 'text-[#EF4444]'
-                          }`}
-                          title={p.camOn ? tr(lang, 'Kamera aktif', 'Camera on') : tr(lang, 'Kamera mati', 'Camera off')}
-                        >
-                          {p.camOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
-                        </span>
-                      </div>
+                      {!(isSelf && isRenamingSelf) && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {canHostMuteMic ? (
+                            <button
+                              type="button"
+                              onClick={() => onHostControlParticipant?.(p.id, 'mute-mic')}
+                              className="w-7 h-7 rounded flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-red-50 dark:hover:bg-red-950/60 hover:text-[#EF4444] transition-colors cursor-pointer"
+                              title={tr(lang, 'Bisukan mikrofon peserta', 'Mute participant microphone')}
+                              aria-label={tr(lang, 'Bisukan mikrofon peserta', 'Mute participant microphone')}
+                            >
+                              <Mic className="w-4 h-4" />
+                            </button>
+                          ) : (
+                            <span
+                              className={`w-7 h-7 rounded flex items-center justify-center ${
+                                p.micOn ? 'text-slate-600 dark:text-zinc-300' : 'text-[#EF4444]'
+                              }`}
+                              title={
+                                p.micOn
+                                  ? tr(lang, 'Mikrofon aktif', 'Mic on')
+                                  : tr(lang, 'Mikrofon mati', 'Mic off')
+                              }
+                            >
+                              {p.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                            </span>
+                          )}
+
+                          {canHostDisableCam ? (
+                            <button
+                              type="button"
+                              onClick={() => onHostControlParticipant?.(p.id, 'disable-cam')}
+                              className="w-7 h-7 rounded flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-red-50 dark:hover:bg-red-950/60 hover:text-[#EF4444] transition-colors cursor-pointer"
+                              title={tr(lang, 'Matikan kamera peserta', 'Turn off participant camera')}
+                              aria-label={tr(lang, 'Matikan kamera peserta', 'Turn off participant camera')}
+                            >
+                              <Video className="w-4 h-4" />
+                            </button>
+                          ) : (
+                            <span
+                              className={`w-7 h-7 rounded flex items-center justify-center ${
+                                p.camOn ? 'text-slate-600 dark:text-zinc-300' : 'text-[#EF4444]'
+                              }`}
+                              title={
+                                p.camOn
+                                  ? tr(lang, 'Kamera aktif', 'Camera on')
+                                  : tr(lang, 'Kamera mati', 'Camera off')
+                              }
+                            >
+                              {p.camOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+                            </span>
+                          )}
+
+                          {isSelf && onRenameSelf && (
+                            <div className="relative" ref={selfMenuRef}>
+                              <button
+                                type="button"
+                                onClick={() => setSelfMenuOpen((v) => !v)}
+                                title={tr(lang, 'Opsi lainnya', 'More options')}
+                                aria-label={tr(lang, 'Opsi lainnya', 'More options')}
+                                className="w-7 h-7 rounded flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+                              >
+                                <MoreVertical className="w-4 h-4" />
+                              </button>
+                              {selfMenuOpen && (
+                                <div className="absolute right-0 top-8 z-40 w-40 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 shadow-lg py-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => startRenameSelf(p.name)}
+                                    className="w-full px-3 py-1.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-violet-50 dark:hover:bg-zinc-800 hover:text-[#6D5CE7] dark:hover:text-[#A598FF] inline-flex items-center gap-2 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                    <span>{tr(lang, 'Ganti Nama', 'Rename')}</span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}

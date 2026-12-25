@@ -108,7 +108,7 @@ export interface SharedDocumentMeta {
   senderId: string;
   senderName: string;
   title: string;
-  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx';
+  fileType: 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'html';
   totalPages: number;
   currentPage: number;
   aspectRatio: number;
